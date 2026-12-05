@@ -307,6 +307,44 @@ class BilibiliSignTest(unittest.TestCase):
             bilibili.sign_query({"page": 1}, "", "")
 
 
+class BilibiliProxyTest(unittest.TestCase):
+    """代理线路传进来的是列表，不是单个地址。
+
+    11-28 那批 10 单里，B 站反查每次都在 `search()` 里抛
+    `'list' object has no attribute 'strip'`，被上层 except 吞成「没对上指纹」：
+    日志上看着是查了没找到，实际一次都没跑成。
+    """
+
+    def _routes(self, proxy) -> list[str]:
+        calls: list[str] = []
+
+        def fake(keyword: str, search_type: str, route: str, timeout: float) -> dict:
+            calls.append(route)
+            raise bilibili.BilibiliError("请求失败")
+
+        with mock.patch.object(bilibili, "_search_once", fake):
+            with self.assertRaises(bilibili.BilibiliError):
+                bilibili.search("naruko", "video", proxy, 3)
+        return calls
+
+    def test_single_proxy_keeps_direct_first(self) -> None:
+        self.assertEqual(
+            self._routes("http://127.0.0.1:7890"),
+            ["", "http://127.0.0.1:7890"],
+        )
+
+    def test_proxy_list_is_accepted(self) -> None:
+        """`_proxy()` 给的是「主代理 + 备代理」的列表：两条都要依次试。"""
+        self.assertEqual(
+            self._routes(["http://a:1", "http://b:2"]),
+            ["", "http://a:1", "http://b:2"],
+        )
+
+    def test_empty_proxy_list_means_direct(self) -> None:
+        self.assertEqual(self._routes([""]), [""])
+        self.assertEqual(self._routes([]), [""])
+
+
 class ResolveSearchPagesTest(unittest.TestCase):
     """主干上的接线：开关、无搜索页、命中、命中不了，四种情况。"""
 
@@ -389,7 +427,7 @@ class ResolveSearchPagesTest(unittest.TestCase):
             {"mid": "9", "name": "真号", "url": "https://space.bilibili.com/9", "images": ["https://i0.hdslb.com/9.jpg"]}
         ]
 
-        def fake_verify(item, target_hash, threshold, proxy="", timeout=12.0, allow_nets=()):
+        def fake_verify(item, target_hash, threshold, proxy="", timeout=12.0, allow_nets=(), target_ratio=None):
             item.status = "match"
             item.distance = 2
             return item
@@ -443,8 +481,8 @@ class ResolveSearchPagesTest(unittest.TestCase):
             return b"img"
 
         with mock.patch.object(plugin, "_download", fake_download), mock.patch.object(
-            module, "dhash", lambda raw: 1
-        ), mock.patch.object(module, "hamming", lambda left, right: 4):
+            module, "measure", lambda raw, target, ratio=None: (4, False)
+        ):
             got = asyncio.run(plugin._search_page_distances(accounts, 0, 0.2))
 
         self.assertEqual(got.get("fast"), 4)

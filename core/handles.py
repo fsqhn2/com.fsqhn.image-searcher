@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import unicodedata
@@ -216,6 +217,38 @@ _AT_NAME = re.compile(
 )
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 
+# 各平台 URL 里「长得像账号、其实只是站内功能页」的那一截。
+# `instagram.com/popular/小拿铁ouo/` 是按名字聚合的热门页，旧规则读成账号 @popular，
+# 首屏写出「Instagram popular」——没人看得懂（11-28 的 fef5、ff8a 两单都中了）。
+# 解析（identity）和渲染（formatting）共用这一份，免得只挡了一头。
+PAGE_SEGMENTS: dict[str, frozenset[str]] = {
+    "Instagram": frozenset(
+        {
+            "p",
+            "reel",
+            "reels",
+            "explore",
+            "accounts",
+            "tv",
+            "stories",
+            "share",
+            "popular",
+            "directory",
+            "embed",
+        }
+    ),
+    "Facebook": frozenset({"profile.php", "pages", "groups", "watch", "reel", "share", "login"}),
+    "Patreon": frozenset({"join", "posts", "login", "home", "cw", "collection", "collections"}),
+}
+
+
+def is_page_segment(platform: str, handle: str) -> bool:
+    """这一截是站内功能页，不是谁的账号。"""
+    segment = str(handle or "").strip().lower()
+    if not segment:
+        return False
+    return segment in PAGE_SEGMENTS.get(str(platform or "").strip(), frozenset())
+
 
 def has_cjk(text: str) -> bool:
     """里面有没有汉字。"""
@@ -380,6 +413,54 @@ def is_board_name(text: str = "") -> bool:
     一附主页就把人引过去（b55a 那条 @cosplay 还是个被封的号）。
     """
     return bool(_BOARD_NAME.fullmatch(str(text or "").strip()))
+
+
+# 平台自己的名字。抖音、小红书这类会把品牌名压在图上（「@小红书」「抖音」），
+# 追查模式读候选图时读到它，就被当成了作者的昵称：c1d6 的水印文本是「@小红书」，
+# 拿去微博搜，正好搜到「小红书薯管家」那个 1194 万粉的官方号，粉量过门槛，
+# 首屏就把它当成线索摆出来了。这些词一个都不许当人名。
+_PLATFORM_NAMES = frozenset(
+    {
+        "小红书", "小红书号", "redbook", "xiaohongshu", "xhs",
+        "抖音", "douyin", "tiktok", "快手", "kuaishou",
+        "微博", "新浪微博", "weibo", "绿洲", "微店", "闲鱼",
+        "贴吧", "百度贴吧", "百度", "知乎", "豆瓣", "lofter", "半次元",
+        "哔哩哔哩", "b站", "bilibili", "bili",
+        "淘宝", "天猫", "京东", "拼多多",
+        "微信", "公众号", "qq", "telegram", "discord",
+        "twitter", "x", "instagram", "facebook", "youtube",
+        "pixiv", "p站", "patreon", "fanbox", "onlyfans", "fansly", "fantia",
+        "deviantart", "artstation", "tumblr", "reddit",
+    }
+)
+
+
+def is_platform_name(text: str = "") -> bool:
+    """这是不是平台自己的名字，不是谁的账号。
+
+    只认整串相等（去掉 @、空格、标点后比），不做包含判断：``@xiaohongshu_cos``
+    这种真号里带品牌名的得放过。中英文两套写法都收，模型读水印时两种都可能吐。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    flat = re.sub(r"[\s@＠._\-·:：()（）【】\[\]]+", "", fold(raw)).lower()
+    if not flat:
+        return False
+    if flat in _PLATFORM_NAMES:
+        return True
+    # 「小红书号：12345」「抖音号 abcd」这种连号一起读出来的写法。
+    for word in _PLATFORM_NAMES:
+        if not flat.startswith(word):
+            continue
+        tail = flat[len(word):]
+        for prefix in ("账号", "号", "id", "acct"):
+            if tail.startswith(prefix):
+                tail = tail[len(prefix):]
+                break
+        if not tail or tail.isdigit():
+            return True
+    return False
 
 
 def title_handle(text: str) -> tuple[str, str]:
@@ -676,6 +757,40 @@ def fold(text: str) -> str:
 def stem(handle: str) -> str:
     """去掉结尾的数字和下划线：kuukow002 → kuukow，kuuko_w → kuuko。"""
     return re.sub(r"[_\d]+$", "", fold(handle).lower())
+
+
+def name_close(query: str, candidate: str, threshold: float = 0.72) -> bool:
+    """两个名字像不像同一个：给「按名字找号」拿回来的检索结果过一道。
+
+    网页检索是模糊的——拿「yuyuioioih」能搜回 @yugioh，两个名字几乎没有重合的
+    部分（1f93 就把 YouTube／X 的 @yugioh 当成「按名字找到的主页」写进了首屏）。
+    判据三条，够用就放过：
+
+    1. 折平标点与大小写后完全一样；
+    2. 有一整段（至少 4 个字符）是另一半的开头：``Kuuko`` → ``Kuukow002``、
+       ``F077`` → ``f0775``、``yuyu`` → ``yuyuioioih``（水印读半截）；
+    3. 编辑相似度 ≥ ``threshold`` 且长度差不离谱：``yuyuioioih`` 与
+       ``yuyuoiioioih`` 这种「同一条水印的两种读法」是 0.82。
+
+    带中文的名字不判：中文昵称对应的是拼音或英文 handle（「小仓千代w」→
+    ``xiaocang``），按字符串相似度比一定判错，交给各平台自己的昵称比对。
+    """
+    raw_query = str(query or "")
+    if has_cjk(raw_query):
+        return True
+    left = re.sub(r"[^0-9a-z]+", "", fold(raw_query).lower())
+    right = re.sub(r"[^0-9a-z]+", "", fold(candidate).lower())
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    for token in re.split(r"[\s_\-./]+", fold(raw_query).lower()):
+        piece = re.sub(r"[^0-9a-z]+", "", token)
+        if len(piece) >= 4 and (right.startswith(piece) or piece.startswith(right)):
+            return True
+    if abs(len(left) - len(right)) > max(2, int(0.25 * max(len(left), len(right)))):
+        return False
+    return difflib.SequenceMatcher(None, left, right).ratio() >= threshold
 
 
 # 模型读水印时最常见的错法就是把 w 读散：w 本来就是两个 u，

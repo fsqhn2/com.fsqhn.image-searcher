@@ -161,6 +161,38 @@ class ParseTweetTest(unittest.TestCase):
         }
         self.assertEqual(fxtwitter.parse_tweet(payload).reposted_by, "")
 
+    def test_parses_reply_target(self) -> None:
+        """回复帖要能拿到「这条回复的是谁」：自己没配图时图只能是别人的（7d2a）。"""
+        payload = {
+            "code": 200,
+            "tweet": {
+                "id": "2105708541210407296",
+                "url": "https://x.com/ios17040102026/status/2105708541210407296",
+                "author": {"screen_name": "ios17040102026", "name": "叶✌"},
+                "text": "@lantern_shark_ 你别说皮下真有可能是男的在盗你图",
+                "media": None,
+                "replying_to": "lantern_shark_",
+                "replying_to_status": "2105693476285489377",
+            },
+        }
+        tweet = fxtwitter.parse_tweet(payload)
+        self.assertEqual(tweet.reply_to_handle, "lantern_shark_")
+        self.assertEqual(tweet.reply_to_id, "2105693476285489377")
+        self.assertEqual(tweet.media, [])
+
+    def test_plain_tweet_has_no_reply_target(self) -> None:
+        payload = {
+            "code": 200,
+            "tweet": {
+                "id": "2117959676180701586",
+                "url": "https://x.com/a/status/2117959676180701586",
+                "author": {"screen_name": "a", "name": "A"},
+            },
+        }
+        tweet = fxtwitter.parse_tweet(payload)
+        self.assertEqual(tweet.reply_to_id, "")
+        self.assertEqual(tweet.reply_to_handle, "")
+
 
 class JudgeTest(unittest.TestCase):
     """链接核对的三态：命中、对不上、没法判断。"""

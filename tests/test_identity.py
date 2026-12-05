@@ -158,6 +158,28 @@ class ProfilesFromSearchTest(unittest.TestCase):
         }
         self.assertEqual(identity.profiles_from_search(payload), [])
 
+    def test_instagram_popular_page_is_not_a_profile(self) -> None:
+        """`instagram.com/popular/<名字>/` 是按名字聚合的热门页，不是谁的主页。
+
+        11-28 的 fef5、ff8a 两单都中了：首屏写成「Instagram popular」，
+        用户根本看不出那是什么。
+        """
+        payload = {
+            "organic_results": [
+                {
+                    "title": "小拿铁ouo - Instagram popularity",
+                    "link": "https://www.instagram.com/popular/%E5%B0%8F%E6%8B%BF%E9%93%81ouo/",
+                    "snippet": "",
+                },
+                {
+                    "title": "fairycosplay",
+                    "link": "https://www.instagram.com/popular/fairycosplay/?hl=en",
+                    "snippet": "",
+                },
+            ]
+        }
+        self.assertEqual(identity.profiles_from_search(payload), [])
+
     def test_script_pages_and_collection_paths_are_not_profiles(self) -> None:
         """脚本页与合集路径不是账号：649c 的主页线索里冒出过「Facebook photo.php」。
 

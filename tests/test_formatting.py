@@ -1758,6 +1758,115 @@ class DowngradedByKindTest(unittest.TestCase):
         self.assertEqual(downgrade_kind(item), "")
 
 
+class ShopPageHitTest(unittest.TestCase):
+    """d268：命中的是网店在卖同款，商品页不能当出处，商品名也不能当人名。"""
+
+    def _shop_best(self) -> Candidate:
+        best = Candidate(
+            engine="lens",
+            url=(
+                "https://www.yami.com/us/en/p/love-apron-butterfly-buttless-maid-costume"
+                "-erotic-lingerie-sexy-free-uniform-set/3031123911"
+            ),
+            platform="yami.com",
+            name="Love Apron Butterfly Buttless Maid Costume Erotic Lingerie .",
+            distance=3,
+            status="suspect",
+            downgrade="shop",
+            note="网店商品页：这页上确实有这张图，但那是店家在用，不是作者发的",
+        )
+        best.finalize()
+        return best
+
+    def test_shop_hit_is_not_a_conclusion(self) -> None:
+        best = self._shop_best()
+        outcome = SearchOutcome(status="ok", best=best, candidates=[best])
+        text = formatting._best_block(outcome)
+        self.assertIn("未找到可靠出处", text)
+        # 得把「命中的是网店在卖同款」说透，不能只写一句未找到。
+        self.assertIn("命中的是网店在卖同款", text)
+        # 商品名不能被摆成「名字」。
+        self.assertNotIn("👤 名字：Love Apron", text)
+        self.assertIn("yami.com", text)
+
+    def test_shop_downgrade_keeps_kind(self) -> None:
+        self.assertEqual(downgrade_kind(self._shop_best()), "shop")
+
+
+class IndexPageHitTest(unittest.TestCase):
+    """537d：命中的是 booru 索引站上的一张同图，站点自己不标来源。"""
+
+    def _index_best(self) -> Candidate:
+        best = Candidate(
+            engine="saucenao",
+            url="https://gelbooru.com/index.php?page=post&s=view&id=7452888",
+            platform="gelbooru.com",
+            similarity=85.6,
+            status="suspect",
+            downgrade="index",
+            note="插画索引站：这页上确实有这张图，但它是索引页，站点没标来源",
+        )
+        best.finalize()
+        return best
+
+    def test_index_hit_is_not_a_conclusion(self) -> None:
+        best = self._index_best()
+        outcome = SearchOutcome(status="ok", best=best, candidates=[best])
+        text = formatting._best_block(outcome)
+        self.assertIn("未找到可靠出处", text)
+        # 说法要落到「索引站上有一张同图、站点没标来源」，不能只说一句未找到。
+        self.assertIn("插画索引站", text)
+        self.assertIn("站点没标来源", text)
+        self.assertIn("gelbooru.com", text)
+        self.assertIn("7452888", text)
+
+    def test_index_downgrade_keeps_kind(self) -> None:
+        self.assertEqual(downgrade_kind(self._index_best()), "index")
+
+    def test_index_line_names_the_site(self) -> None:
+        best = self._index_best()
+        outcome = SearchOutcome(status="ok", best=best, candidates=[best])
+        line = formatting._downgraded_pick_line(outcome)
+        self.assertIn("👉", line)
+        self.assertIn("站点没标来源", line)
+        self.assertIn("gelbooru.com", line)
+
+
+class NameHuntSourceTest(unittest.TestCase):
+    """线索是哪来的要写对：1f93 的水印号被写成了「从标题里读出来的」。"""
+
+    def test_watermark_name_says_so(self) -> None:
+        outcome = SearchOutcome()
+        outcome.name_hunt = {
+            "name": "咲鱼咔咔",
+            "status": "seen",
+            "source": "水印",
+            "profiles": [
+                {
+                    "platform": "微博",
+                    "handle": "7946243118",
+                    "name": "咲鱼咔咔",
+                    "followers": 14000,
+                    "url": "https://weibo.com/u/7946243118",
+                }
+            ],
+        }
+        text = "\n".join(formatting._name_hunt_lines(outcome))
+        self.assertIn("图上水印读出来的", text)
+        self.assertNotIn("从标题里读出来的", text)
+
+    def test_title_name_keeps_the_old_wording(self) -> None:
+        outcome = SearchOutcome()
+        outcome.name_hunt = {
+            "name": "小仓千代w",
+            "status": "seen",
+            "source": "",
+            "profiles": [{"platform": "X", "handle": "xiaocangw", "url": "https://x.com/xiaocangw"}],
+        }
+        text = "\n".join(formatting._name_hunt_lines(outcome))
+        self.assertIn("从标题里读出来的", text)
+
+
 class RepostPlatformLabelTest(unittest.TestCase):
     """落在图集 / 搬运站又没有账号时，平台那行得说清这不是作者主页。"""
 
@@ -1959,6 +2068,20 @@ class WatermarkProfileTest(unittest.TestCase):
         text = formatting._best_block(outcome)
         self.assertIn("封禁", text)
         self.assertNotIn("https://x.com/someone", text)
+
+    def test_missing_account_keeps_no_link(self) -> None:
+        """d268 水印读出 F077、x.com/F077 查无此号：别附个 404 让人以为人找到了。"""
+        outcome = SearchOutcome()
+        outcome.vision = {
+            "watermark": "F077",
+            "watermark_handle": "F077",
+            "watermark_url": "https://x.com/F077",
+            "watermark_state": "missing",
+            "watermark_note": "查无此号",
+        }
+        text = formatting._best_block(outcome)
+        self.assertIn("X 上没有这个号", text)
+        self.assertNotIn("https://x.com/F077", text)
 
     def test_weak_read_shows_no_profile_link(self) -> None:
         """读歪撞上的同名号：写清「读不准」，但不给主页（832b 的 Stellach）。"""
@@ -3032,3 +3155,154 @@ class HelpTextTest(unittest.TestCase):
         text = build_help("盆地找鸡")
         self.assertNotIn("卡片", text)
         self.assertIn("合并转发", text)
+
+
+class NameHuntPageSegmentTest(unittest.TestCase):
+    """「按名字找出的主页」里不能出现站内功能页。
+
+    11-28 那批摘要里存着 `Instagram/popular`，首屏原样印成「Instagram popular」，
+    而且这些旧摘要还会被「更多」和重放再印一次——所以渲染侧也得挡。
+    """
+
+    def _text(self, profiles: list[dict]) -> str:
+        outcome = SearchOutcome(status="not_found", total_candidates=1)
+        outcome.name_hunt = {
+            "status": "seen",
+            "name": "小拿铁ouo",
+            "profiles": profiles,
+            "source": "",
+        }
+        text, _images = build_first_reply(_task(outcome), command="盆地找鸡")
+        return text
+
+    def test_drops_instagram_popular_page(self) -> None:
+        text = self._text(
+            [
+                {
+                    "platform": "Instagram",
+                    "handle": "popular",
+                    "url": "https://www.instagram.com/popular/xiaonatie/",
+                }
+            ]
+        )
+        self.assertNotIn("Instagram popular", text)
+        # 全被挡掉时整行都不出现，而不是留个「：」挂空
+        self.assertNotIn("按名字找出这些主页", text)
+
+    def test_keeps_real_profile_next_to_it(self) -> None:
+        text = self._text(
+            [
+                {
+                    "platform": "Instagram",
+                    "handle": "popular",
+                    "url": "https://www.instagram.com/popular/xiaonatie/",
+                },
+                {"platform": "TikTok", "handle": "xiaonatie", "url": "https://tiktok.com/@xiaonatie"},
+            ]
+        )
+        self.assertIn("TikTok xiaonatie", text)
+        self.assertNotIn("popular", text)
+
+
+class GrokErrorBriefTest(unittest.TestCase):
+    """Grok 的报错原文不能进群：里面带着余额、request id 和整段中转站 JSON。"""
+
+    def test_quota_is_called_quota(self) -> None:
+        raw = (
+            '调用 grok-4.7 失败：HTTP 403：{"error":{"message":"Insufficient user quota, '
+            'remaining quota: ¥-0.007248 (request id: 2026（试过 grok-4.7）'
+        )
+        brief = formatting.grok_error_brief(raw)
+        self.assertEqual(brief, "额度用完了")
+        self.assertNotIn("quota", brief)
+        self.assertNotIn("¥", brief)
+
+    def test_auth_vs_timeout_vs_unknown(self) -> None:
+        self.assertEqual(formatting.grok_error_brief("调用 x 失败：HTTP 401"), "中转站没认这个 key")
+        self.assertEqual(formatting.grok_error_brief("中转站 210 秒内没响应"), "中转站没响应")
+        self.assertEqual(formatting.grok_error_brief("奇怪的报错 abc"), "没跑通")
+        self.assertEqual(formatting.grok_error_brief(""), "")
+
+    def test_pending_block_is_explained(self) -> None:
+        """额度刚用完的那十分钟里，提示要说得像人话。"""
+        brief = formatting.grok_error_brief("上一次额度用完／key 被拒，这会儿先不试")
+        self.assertIn("额度用完", brief)
+
+    def test_first_reply_does_not_leak_raw_error(self) -> None:
+        outcome = SearchOutcome(status="not_found", total_candidates=3)
+        outcome.grok = {
+            "ok": False,
+            "tier": "none",
+            "error": "调用 grok-4.7 失败：HTTP 403：Insufficient user quota, remaining quota: ¥-0.007248",
+        }
+        text, _images = build_first_reply(_task(outcome), command="盆地找鸡")
+        self.assertIn("Grok 找人没做成：额度用完了", text)
+        self.assertNotIn("Insufficient", text)
+        self.assertNotIn("request id", text)
+
+
+class SuspectsTailTest(unittest.TestCase):
+    """「另有 N 条同角色」和「共收到 M 条」并成一句，别再让两个数字各说各话。"""
+
+    def test_merges_total_into_one_line(self) -> None:
+        first = Candidate(engine="lens", url="https://example.com/a", distance=22, status="suspect")
+        first.finalize()
+        second = Candidate(engine="yandex", url="https://example.com/b", distance=26, status="suspect")
+        second.finalize()
+        outcome = SearchOutcome(
+            status="not_found",
+            candidates=[first, second],
+            total_candidates=68,
+        )
+        text, _images = build_first_reply(_task(outcome), command="盆地找鸡")
+        self.assertIn("另有 2 条是同角色或同款服装的图", text)
+        self.assertIn("备选全在参考区（共 68 条）", text)
+        # 老写法会再单起一行「共收到 68 条结果」
+        self.assertNotIn("共收到 68 条结果", text)
+
+
+class VisionPickPreferenceTest(unittest.TestCase):
+    """s-20261130-1235-4309：首屏摆的是距离 29 的搬运站，真正的线索在 X 上。"""
+
+    def _task(self, outcome) -> SearchTask:
+        return SearchTask(
+            task_id="s-20261130-1235-4309",
+            stream_id="g1",
+            user_id="u1",
+            status="done",
+            outcome=outcome,
+        )
+
+    def test_x_account_beats_a_closer_repost_site(self) -> None:
+        repost = Candidate(
+            engine="lens",
+            url="https://masterfap.net/photo/1",
+            image_url="https://masterfap.net/1.jpg",
+            distance=29,
+            status="suspect",
+            platform="masterfap.net",
+            note="视觉复核：疑似同一个人，但那是 masterfap.net 上的页面、不是作者主页（指纹距离 29，超过阈值 8），仅供参考",
+        )
+        on_x = Candidate(
+            engine="lens",
+            url="https://x.com/moliyuYy/with_replies",
+            image_url="https://pbs.twimg.com/media/a.jpg",
+            distance=32,
+            status="suspect",
+            platform="X (Twitter)",
+            handle="@moliyuYy",
+            note="视觉复核：疑似同一个人，但那是转发页、图不是她发的（指纹距离 32，超过阈值 8），仅供参考",
+        )
+        outcome = SearchOutcome(
+            status="not_found",
+            candidates=[repost, on_x],
+            vision={"ok": True, "checked": 4, "downgraded": 2, "reason": "同一张砖墙背景"},
+        )
+        text = formatting.build_text_summary(
+            self._task(outcome), command="麦麦寻人", show_reference=True, limit=3
+        )
+        self.assertIn("视觉挑中的、带账号的那条", text)
+        self.assertIn("x.com/moliyuYy", text)
+        # 搬运站仍在参考区里，只是不再霸占首屏那一行
+        self.assertNotIn("👉 视觉挑中的那条（masterfap.net", text)
+

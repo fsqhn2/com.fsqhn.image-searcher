@@ -810,6 +810,39 @@ class HelpCommandTest(unittest.TestCase):
         self.assertIn("1 天", sent[0])
 
 
+class ToolDescriptionTest(unittest.TestCase):
+    """工具描述的口径：模糊的「搜一下」不算，必须明确要出处／来源／画师。
+
+    11-27 群里有人对着图说「你自己搜」，planner 就调了 image_search，跑了一分钟、
+    往群里丢了一张没结果的卡片。所以命中条件要写在描述最前面。
+    """
+
+    def test_brief_requires_explicit_source_request(self) -> None:
+        module = import_plugin()
+        brief = module.IMAGE_SEARCH_BRIEF
+        for word in ("出处", "来源", "画师", "找鸡", "找来源"):
+            self.assertIn(word, brief)
+        self.assertIn("你自己搜", brief)
+
+    def test_detailed_lists_allowed_and_rejected_cases(self) -> None:
+        module = import_plugin()
+        text = module.IMAGE_SEARCH_DETAILED
+        self.assertIn("使用条件", text)
+        self.assertIn("不要用的场合", text)
+        for word in ("你自己搜", "搜一下", "去查查", "web_search"):
+            self.assertIn(word, text)
+        self.assertIn("确实有一张图可搜", text)
+
+    def test_decorator_uses_those_constants(self) -> None:
+        module = import_plugin()
+        meta = getattr(module.ImageSearcherPlugin.image_search, "_host_meta", None)
+        if meta is None:  # 宿主版 SDK 不保留元数据，这个断言只在桩里跑
+            self.skipTest("当前 SDK 不暴露装饰器元数据")
+        args, kwargs = meta
+        self.assertEqual(kwargs["brief_description"], module.IMAGE_SEARCH_BRIEF)
+        self.assertEqual(kwargs["detailed_description"], module.IMAGE_SEARCH_DETAILED)
+
+
 class PlainResendCommandTest(unittest.TestCase):
     """「直发」指令：卡片没被客户端画出来时，把同一份结果换成一条普通图文消息重发。
 
@@ -1436,6 +1469,198 @@ class XGuessSiteNameTest(unittest.TestCase):
         self.assertEqual(asked, [])
 
 
+class ShopPageNotANameSourceTest(unittest.TestCase):
+    """网店商品页的标题是商品名：d268 从 yami.com 那串商品名里抽出了 @Lingerie。"""
+
+    def _shop(self):
+        module = self.module
+        shop = module.Candidate(
+            engine="lens",
+            url=(
+                "https://www.yami.com/us/en/p/love-apron-butterfly-buttless-maid-costume"
+                "-erotic-lingerie-sexy-free-uniform-set/3031123911"
+            ),
+            platform="yami.com",
+            title="Love Apron Butterfly Buttless Maid Costume Erotic Lingerie .",
+        )
+        shop.status = "match"
+        shop.distance = 3
+        return shop
+
+    def setUp(self) -> None:
+        self.module = import_plugin()
+
+    def _plugin(self):
+        plugin = object.__new__(self.module.ImageSearcherPlugin)
+        return plugin
+
+    def test_shop_page_cannot_supply_a_name(self) -> None:
+        plugin = self._plugin()
+        config = mock.Mock()
+        config.plugin.hash_threshold = 8
+        page = self.module.Candidate(
+            engine="lens",
+            url="https://xx.knit.bid/en/article/32501/",
+            title="Cosplay] ran3 - Cure Nyammy black stockings purple staff ...",
+        )
+        page.status = "match"
+        page.distance = 3
+        with mock.patch.object(
+            self.module.ImageSearcherPlugin, "config", config, create=True
+        ):
+            self.assertFalse(plugin._name_source_page(self._shop()))
+            self.assertTrue(plugin._name_source_page(page))
+
+    def test_shop_title_does_not_feed_the_x_hunt(self) -> None:
+        """「Erotic Lingerie」里的 Lingerie 是个 1.5 万粉的同名号，跟图没关系。"""
+        plugin = self._plugin()
+        asked: list[str] = []
+
+        async def profile(self, handle):
+            asked.append(handle)
+            return {"screen_name": handle, "name": handle, "followers": 15362}
+
+        with (
+            mock.patch.object(
+                self.module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None
+            ),
+            mock.patch.object(self.module.ImageSearcherPlugin, "_profile", profile),
+        ):
+            found = asyncio.run(plugin._hunt_x_handle([self._shop()]))
+
+        self.assertIsNone(found)
+        self.assertEqual(asked, [])
+
+    def test_shop_title_does_not_feed_the_paid_hunt(self) -> None:
+        """同一串商品名里的 Butterfly 曾在泄露站撞上一个无关的 OnlyFans 主页。"""
+        plugin = self._plugin()
+
+        async def probe(self, name):
+            raise AssertionError(f"不该拿商品名去探付费页：{name}")
+
+        with mock.patch.object(self.module.ImageSearcherPlugin, "_paid_probe", probe):
+            found = asyncio.run(plugin._hunt_paid([self._shop()]))
+
+        self.assertIsNone(found)
+
+
+class NameHuntClosenessTest(unittest.TestCase):
+    """按名字找号拿回来的是模糊检索结果，名字不像的不许写进首屏（1f93 的 @yugioh）。"""
+
+    def test_fuzzy_result_is_dropped(self) -> None:
+        module = import_plugin()
+        row = {"platform": "YouTube", "handle": "yugioh", "url": "https://www.youtube.com/@yugioh"}
+        self.assertFalse(module.ImageSearcherPlugin._name_profile_close("yuyuioioih", row))
+
+    def test_other_reading_of_the_same_watermark_is_kept(self) -> None:
+        module = import_plugin()
+        row = {"platform": "X", "handle": "yuyuoiioioih", "url": "https://x.com/yuyuoiioioih"}
+        self.assertTrue(module.ImageSearcherPlugin._name_profile_close("yuyuioioih", row))
+
+
+class ReplyTweetDemotionTest(unittest.TestCase):
+    """回复帖自己没配图，图就不是它发的。
+
+    s-20261203-0916-7d2a：原图是小梅ｻﾝ的，候选里「叶✌」那条一句回复
+    「你别说皮下真有可能是男的在盗你图」distance 0 排第一，她本人 distance 1 排第二。
+    插件认了前者，还因为「已经有指纹命中」把按名字找号、角色线索全跳过了。
+    """
+
+    def _plugin(self):
+        module = import_plugin()
+        plugin = object.__new__(module.ImageSearcherPlugin)
+        plugin._vlog = mock.Mock()
+        return module, plugin
+
+    def _candidate(self, module):
+        return module.Candidate(
+            engine="lens",
+            url="https://x.com/ios17040102026/status/2105708541210407296?lang=da",
+            title="叶✌ on X",
+            status="match",
+            distance=0,
+            platform="X (Twitter)",
+        )
+
+    def test_reply_without_media_is_demoted(self) -> None:
+        module, plugin = self._plugin()
+        item = self._candidate(module)
+        tweet = module.fxtwitter.Tweet(
+            ok=True,
+            tweet_id="2105708541210407296",
+            handle="ios17040102026",
+            name="叶✌",
+            text="你别说皮下真有可能是男的在盗你图",
+            media=[],
+            reply_to_handle="lantern_shark_",
+            reply_to_id="2105693476285489377",
+        )
+        changed = module.ImageSearcherPlugin._apply_tweet_identity(plugin, item, tweet)
+        self.assertTrue(changed)
+        self.assertEqual(item.status, "suspect")
+        self.assertIn("回复帖", item.note)
+
+    def test_reply_with_own_media_is_kept(self) -> None:
+        module, plugin = self._plugin()
+        item = self._candidate(module)
+        tweet = module.fxtwitter.Tweet(
+            ok=True,
+            tweet_id="2105708541210407296",
+            handle="ios17040102026",
+            media=["https://pbs.twimg.com/media/HTDh9A5b0AAioec.jpg"],
+            reply_to_handle="lantern_shark_",
+            reply_to_id="2105693476285489377",
+        )
+        self.assertFalse(module.ImageSearcherPlugin._apply_tweet_identity(plugin, item, tweet))
+        self.assertEqual(item.status, "match")
+
+
+class IndexSiteDemotionTest(unittest.TestCase):
+    """537d：落在 booru 索引站上的命中，不能当「找到了」。
+
+    SauceNAO 85.6% 落在 gelbooru 的 post 7452888，那条原始返回里连 source 都没有，
+    首屏只剩平台名／相似度／链接三行。索引页上有这张图，但站点自己不标作者。
+    """
+
+    def _candidate(self, module, url=None, platform="gelbooru.com", handle=""):
+        return module.Candidate(
+            engine="saucenao",
+            url=url or "https://gelbooru.com/index.php?page=post&s=view&id=7452888",
+            platform=platform,
+            similarity=85.6,
+            status="match",
+            handle=handle,
+        )
+
+    def test_index_page_hit_is_demoted(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module)
+        self.assertTrue(module.ImageSearcherPlugin._demote_index_site(item))
+        self.assertEqual(item.status, "suspect")
+        self.assertEqual(item.downgrade, "index")
+        self.assertIn("站点没标来源", item.note)
+
+    def test_author_page_hit_is_kept(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module, url="https://www.pixiv.net/artworks/1", platform="pixiv")
+        self.assertFalse(module.ImageSearcherPlugin._demote_index_site(item))
+        self.assertEqual(item.status, "match")
+
+    def test_hit_with_a_handle_is_kept(self) -> None:
+        """已经追到人身上了（有 handle），就不该再按索引页降级。"""
+        module = import_plugin()
+        item = self._candidate(module, handle="@someone")
+        self.assertFalse(module.ImageSearcherPlugin._demote_index_site(item))
+        self.assertEqual(item.status, "match")
+
+    def test_empty_or_suspect_is_ignored(self) -> None:
+        module = import_plugin()
+        self.assertFalse(module.ImageSearcherPlugin._demote_index_site(None))
+        item = self._candidate(module)
+        item.status = "suspect"
+        self.assertFalse(module.ImageSearcherPlugin._demote_index_site(item))
+
+
 class ListingPageExpansionTest(unittest.TestCase):
     """指纹命中落在站点列表页上时，顺着那张缩略图挖到具体那篇帖子。"""
 
@@ -1481,7 +1706,7 @@ class ListingPageExpansionTest(unittest.TestCase):
         async def fetch(self, url):
             return post_html if "/post/" in url else listing_html
 
-        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None):
+        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None, ratio=None):
             candidate.distance = 3
             candidate.status = "match"
             candidate.note = "指纹一致（距离 3）"
@@ -1537,7 +1762,7 @@ class ListingPageExpansionTest(unittest.TestCase):
         async def fetch(self, url):
             return "" if "/post/" in url else listing_html
 
-        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None):
+        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None, ratio=None):
             candidate.distance = 30
             candidate.status = "mismatch"
             candidate.note = "指纹不符（距离 30）"
@@ -1580,7 +1805,7 @@ class ListingPageExpansionTest(unittest.TestCase):
         async def fetch(self, url):
             return post_html
 
-        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None):
+        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None, ratio=None):
             candidate.distance = 0
             candidate.status = "match"
             candidate.note = "指纹一致（距离 0）"
@@ -1614,7 +1839,7 @@ class ListingPageExpansionTest(unittest.TestCase):
         async def fetch(self, url):
             return post_html if "/post/" in url else listing_html
 
-        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None):
+        def fake_verify(candidate, target, threshold, proxy, timeout, nets=None, ratio=None):
             candidate.distance = 0
             candidate.status = "match"
             candidate.note = "指纹一致（距离 0）"
@@ -1990,6 +2215,121 @@ class ProxyFallbackConfigTest(unittest.TestCase):
         self.assertEqual(plugin._proxy(), ["http://127.0.0.1:10809"])
         _module, plugin = self._plugin("direct", "direct")
         self.assertEqual(plugin._proxy(), [""])
+
+
+class VisionRepostRescueTest(unittest.TestCase):
+    """s-20261130-1235-4309：视觉挑中的落在转发页，先去翻那个号的带图帖。
+
+    以前这里一句「转发页、图不是她发的」就降级，四条全降、best 变空，后面那条
+    「视觉认人后翻带图帖核实」的路一步都没跑。翻到才升 match，翻不到维持降级。
+    """
+
+    def _candidate(
+        self,
+        module,
+        *,
+        url: str,
+        platform: str = "X (Twitter)",
+        handle: str = "@moliyuYy",
+        distance: int = 32,
+    ):
+        item = module.Candidate(
+            engine="lens", url=url, image_url="https://pbs.twimg.com/media/a.jpg"
+        )
+        item.platform = platform
+        item.handle = handle
+        item.distance = distance
+        item.status = "suspect"
+        item.downgrade = "vision"
+        item.note = "视觉复核：疑似同一个人，但那是转发页、图不是她发的，仅供参考"
+        return item
+
+    def _stub(self, hit):
+        calls: list[str] = []
+
+        class Stub:
+            def _vlog(self, *args, **kwargs) -> None:
+                pass
+
+            async def _media_lookup(self, handle: str, upload: bytes):
+                calls.append(handle)
+                return hit
+
+        return Stub(), calls
+
+    def test_promotes_when_the_posts_match(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module, url="https://x.com/moliyuYy/with_replies")
+        stub, calls = self._stub(
+            {
+                "url": "https://x.com/moliyuYy/status/2125198248872976434",
+                "distance": 5,
+                "image": "https://pbs.twimg.com/media/x.jpg",
+            }
+        )
+        info = {"downgraded": 1, "picked": [], "picked_images": []}
+        degraded = [item]
+        asyncio.run(
+            module.ImageSearcherPlugin._rescue_vision_repost(
+                stub, [item], b"img", info, degraded
+            )
+        )
+        self.assertEqual(calls, ["moliyuYy"])
+        self.assertEqual(item.status, "match")
+        self.assertEqual(item.distance, 5)
+        self.assertIn("找到这张", item.note)
+        self.assertEqual(info["downgraded"], 0)
+        self.assertEqual(degraded, [])
+        self.assertIn("x.com/moliyuYy/status/2125198248872976434", item.url)
+        self.assertEqual(info["picked"], ["https://pbs.twimg.com/media/x.jpg"])
+
+    def test_stays_downgraded_when_nothing_is_found(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module, url="https://x.com/moliyuYy/with_replies")
+        stub, _calls = self._stub({"error": "HTTP 404"})
+        info = {"downgraded": 1, "picked": [], "picked_images": []}
+        degraded = [item]
+        asyncio.run(
+            module.ImageSearcherPlugin._rescue_vision_repost(
+                stub, [item], b"img", info, degraded
+            )
+        )
+        self.assertEqual(item.status, "suspect")
+        self.assertEqual(item.downgrade, "vision")
+        self.assertEqual(info["downgraded"], 1)
+        self.assertEqual(degraded, [item])
+
+    def test_only_the_closest_account_is_looked_up(self) -> None:
+        """每条单只翻一条：预算有限，先翻最有可能是本人的那个号。"""
+        module = import_plugin()
+        far = self._candidate(
+            module, url="https://x.com/someone/with_replies", handle="@someone", distance=30
+        )
+        near = self._candidate(module, url="https://x.com/moliyuYy/with_replies", distance=5)
+        stub, calls = self._stub(None)
+        asyncio.run(
+            module.ImageSearcherPlugin._rescue_vision_repost(
+                stub, [far, near], b"img", {"downgraded": 2, "picked": [], "picked_images": []}, [far, near]
+            )
+        )
+        self.assertEqual(calls, ["moliyuYy"])
+
+    def test_non_x_candidates_are_not_looked_up(self) -> None:
+        module = import_plugin()
+        item = self._candidate(
+            module,
+            url="https://reddit.com/r/x/comments/1",
+            platform="reddit",
+            handle="",
+            distance=32,
+        )
+        stub, calls = self._stub(None)
+        asyncio.run(
+            module.ImageSearcherPlugin._rescue_vision_repost(
+                stub, [item], b"img", {"downgraded": 1, "picked": [], "picked_images": []}, [item]
+            )
+        )
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

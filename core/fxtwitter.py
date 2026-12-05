@@ -47,6 +47,11 @@ class Tweet:
     # 照抄就把结论挂到转发的人头上——实测 0.7.56 那单把 @sssmnms 的图判给了
     # 转发者 @redwine278。
     reposted_by: str = ""
+    # 这条是回复帖时，被回复那条的账号与帖子 ID。回复帖自己没配图时，图只能来自
+    # 被回复的那条——7d2a 那单把「叶✌」一句回复（distance 0，图是别人的）当成了
+    # 作者，真正发这张图的人在旁边排 distance 1。
+    reply_to_handle: str = ""
+    reply_to_id: str = ""
 
 
 def parse_tweet_id(text: str) -> str:
@@ -104,6 +109,14 @@ def parse_tweet(payload: dict | None, *, tweet_id: str = "") -> Tweet:
     quote = data.get("quote") if isinstance(data.get("quote"), dict) else {}
     quote_author = quote.get("author") if isinstance(quote.get("author"), dict) else {}
     reposter = data.get("reposted_by") if isinstance(data.get("reposted_by"), dict) else {}
+    # ``replying_to`` 实测是账号名字符串（"lantern_shark_"），也见过对象形式，
+    # 两种都收；``replying_to_status`` 是被回复那条的 ID。
+    reply_to = data.get("replying_to")
+    if isinstance(reply_to, dict):
+        reply_handle = str(reply_to.get("screen_name") or "").strip()
+    else:
+        reply_handle = str(reply_to or "").strip()
+    reply_id = str(data.get("replying_to_status") or "").strip()
 
     return Tweet(
         ok=True,
@@ -121,6 +134,8 @@ def parse_tweet(payload: dict | None, *, tweet_id: str = "") -> Tweet:
         quote_name=str(quote_author.get("name") or "").strip(),
         quote_text=str(quote.get("text") or ""),
         reposted_by=str(reposter.get("screen_name") or "").strip(),
+        reply_to_handle=reply_handle,
+        reply_to_id=reply_id,
     )
 
 

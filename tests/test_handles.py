@@ -678,3 +678,36 @@ class TitleAtAuthorTest(unittest.TestCase):
     def test_ignores_empty_and_platform_words(self) -> None:
         self.assertEqual(handles.title_at_author(""), "")
         self.assertEqual(handles.title_at_author("@porn的动态"), "")
+
+
+class PlatformNameTest(unittest.TestCase):
+    """平台名不是人名：c1d6 的候选图上压着「@小红书」，被当成作者去微博搜了。"""
+
+    def test_brand_names_are_rejected(self) -> None:
+        for text in ("@小红书", "小红书号", "@小红书号：12345", "抖音", "哔哩哔哩", "微博", "抖音号 754091299"):
+            self.assertTrue(handles.is_platform_name(text), text)
+
+    def test_real_handles_that_only_start_with_a_brand_are_kept(self) -> None:
+        for text in ("@xiaohongshu_cos", "@yuyuioioih", "@xdaily", "咲鱼咔咔", ""):
+            self.assertFalse(handles.is_platform_name(text), text)
+
+
+class NameCloseTest(unittest.TestCase):
+    """检索是模糊的：搜「yuyuioioih」能搜回 @yugioh，那不算同一个人。"""
+
+    def test_fuzzy_search_noise_is_dropped(self) -> None:
+        self.assertFalse(handles.name_close("yuyuioioih", "yugioh"))
+        self.assertFalse(handles.name_close("Stellach", "giovanna_cosplay"))
+
+    def test_readings_of_the_same_watermark_are_kept(self) -> None:
+        self.assertTrue(handles.name_close("yuyuioioih", "yuyuoiioioih"))
+        self.assertTrue(handles.name_close("F077", "f0775"))
+        self.assertTrue(handles.name_close("Ryomky", "ryomky_x"))
+
+    def test_a_name_that_is_only_the_handle_prefix_is_kept(self) -> None:
+        """标题写「Mio Kuuko」，真号是 Kuukow002：前缀对得上就算。"""
+        self.assertTrue(handles.name_close("Mio Kuuko", "Kuukow002"))
+
+    def test_cjk_names_are_not_judged_by_string_similarity(self) -> None:
+        """中文昵称对应的是拼音 handle，按字面比一定判错。"""
+        self.assertTrue(handles.name_close("小仓千代w", "xiaocang"))

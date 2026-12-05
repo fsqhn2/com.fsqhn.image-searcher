@@ -1,0 +1,54 @@
+# 融合版门禁。通用项（长度、危险命令、失效引用、密钥）借鉴现成 linter 的检查集，
+# 项目专属项只有本仓库知道（装饰器、PIL 全局）。加 --external 可叠加 agent-rules-lint。
+# 跑法：python scripts/check_guardrails.py --root .
+
+[[rules]]
+id = "agent-doc-budget"
+type = "max_lines"
+paths = ["AGENTS.md"]
+max_lines = 60
+message = "超过 60 行的规则文件会稀释成噪声，没人真读"
+fix = "细节移到 docs/agent-notes.md；能判定的挪进本文件；剩下的删掉"
+
+[[rules]]
+id = "dead-refs"
+type = "refs"
+paths = ["AGENTS.md"]
+message = "文档引用了不存在的文件，接手的人会照着找，找不到就以为环境坏了"
+fix = "删掉失效引用，或改成现在的路径"
+
+[[rules]]
+id = "risky-commands"
+type = "phrases"
+paths = ["AGENTS.md", "README.md"]
+severity = "warn"
+phrases = ["rm -rf", "git push --force", "git commit --no-verify", "chmod 777"]
+message = "危险命令写进文档，等于给了一个照做的理由"
+fix = "写清前置条件与回滚方式，或改成一条检查、一次人工确认"
+
+[[rules]]
+id = "no-action-decorator"
+type = "pattern"
+paths = ["**/*.py"]
+exclude = ["**/tests/**"]
+pattern = '@Action\b'
+message = "@Action 不是本插件的入口装饰器，宿主不会按预期派发"
+fix = "用 @Tool / @Command / @HookHandler"
+
+[[rules]]
+id = "no-pil-global-pixels"
+type = "pattern"
+paths = ["**/*.py"]
+exclude = ["**/tests/**"]
+pattern = '''^\s*(Image\.)?MAX_IMAGE_PIXELS\s*='''
+message = "Image.MAX_IMAGE_PIXELS 是 PIL 的模块级全局，会连累同一进程里的其他插件"
+fix = "用 hashing.MAX_PIXELS 在解码前自己判断"
+
+[[rules]]
+id = "hardcoded-secret"
+type = "pattern"
+paths = ["**/*.py", "**/*.json", "**/*.toml"]
+exclude = ["**/tests/**", "**/config.example.toml", "**/config.toml", "**/_manifest.json"]
+pattern = '''(?i)(api[_-]?key|access[_-]?token|secret|password)\s*[=:]\s*["'][A-Za-z0-9_\-]{16,}["']'''
+message = "密钥写死会随仓库和 Release 包扩散，事后无法确认泄露范围"
+fix = "只从 config.toml 读；仓库里只留 config.example.toml"

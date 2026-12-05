@@ -1234,3 +1234,183 @@ class HostingChainTest(unittest.TestCase):
             link = host_image_publicly(b"x" * 64, note=notes.append, hosting=("chatglm",))
         self.assertEqual(link, "")
         self.assertTrue(any("没回直链" in item for item in notes), notes)
+
+
+class CropToleranceVerifyTest(unittest.TestCase):
+    """s-20261130-1235-4309：原图被裁掉一截，距离 32，四条候选全被判成两张图。"""
+
+    @staticmethod
+    def _photo(seed: int, size: tuple[int, int] = (768, 768)) -> bytes:
+        import random
+        from io import BytesIO
+
+        from PIL import Image, ImageDraw
+
+        rnd = random.Random(seed)
+        image = Image.new("RGB", size, (18, 20, 28))
+        draw = ImageDraw.Draw(image)
+        width, height = size
+        for y in range(height):
+            shade = int(30 + 180 * y / height)
+            draw.line([(0, y), (width, y)], fill=(shade, shade // 2 + 20, 200 - shade // 3))
+        for _ in range(14):
+            x0 = rnd.randint(0, width - 80)
+            y0 = rnd.randint(0, height - 80)
+            x1 = x0 + rnd.randint(60, 260)
+            y1 = y0 + rnd.randint(60, 260)
+            color = (rnd.randint(0, 255), rnd.randint(0, 255), rnd.randint(0, 255))
+            if rnd.random() < 0.5:
+                draw.rectangle([x0, y0, x1, y1], fill=color)
+            else:
+                draw.ellipse([x0, y0, x1, y1], fill=color)
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from io import BytesIO
+
+        from PIL import Image
+
+        from core.hashing import dhash
+
+        cls.full = cls._photo(11)
+        with Image.open(BytesIO(cls.full)) as image:
+            width, height = image.size
+            keep = int(width * 0.6)
+            buffer = BytesIO()
+            # 用户手上那张：只留右边一截，靠右对齐——4309 原图的真实情况。
+            image.crop((width - keep, 0, width, height)).save(buffer, format="PNG")
+            cls.target = buffer.getvalue()
+        cls.target_hash = dhash(cls.target)
+        assert cls.target_hash is not None
+        cls.target_ratio = keep / height
+
+    def _verify(
+        self,
+        image: bytes,
+        target_ratio=None,
+        url: str = "https://x.com/moliyuYy/status/1",
+    ):
+        candidate = Candidate(
+            engine="lens",
+            url=url,
+            image_url="https://pbs.twimg.com/media/abc.jpg",
+        )
+        with mock.patch("core.engines.download_image_multi", return_value=image):
+            return verify_candidate(candidate, self.target_hash, 8, "", 5, (), target_ratio)
+
+    def test_without_ratio_it_is_two_different_images(self) -> None:
+        result = self._verify(self.full)
+        self.assertEqual(result.status, "mismatch")
+        self.assertGreater(result.distance or 0, 8)
+
+    def test_with_ratio_the_cropped_copy_matches(self) -> None:
+        result = self._verify(self.full, self.target_ratio)
+        self.assertEqual(result.status, "match")
+        self.assertLessEqual(result.distance or 99, 8)
+        self.assertIn("按裁剪比对", result.note)
+
+    def test_cropped_hit_on_x_listing_page_is_still_not_the_post(self) -> None:
+        """裁对了也只是「图在这一页出现过」，回复列表页不能当原帖。"""
+        result = self._verify(
+            self.full, self.target_ratio, url="https://x.com/moliyuYy/with_replies"
+        )
+        self.assertEqual(result.status, "suspect")
+        self.assertIn("不是哪条帖子", result.note)
+
+    def test_unrelated_photo_is_not_rescued_by_the_crop(self) -> None:
+        result = self._verify(self._photo(12), self.target_ratio)
+        self.assertEqual(result.status, "mismatch")
+        self.assertGreater(result.distance or 0, 20)
+
+
+class SauceNaoSourceTest(unittest.TestCase):
+    """booru 条目的 `source` 是链接时，结论地址要用它，别停在索引页。
+
+    537d 那单 SauceNAO 落在 gelbooru 的 post 上，原始返回里没有 `source`，首屏只剩
+    平台名／相似度／链接；而那些带 source 的条目，原帖地址就写在里面，原来只把它
+    当标题用，等于把原作者丢了。
+    """
+
+    def _search(self, results):
+        from core.engines import SauceNaoEngine
+        from core.keypool import KeyPool
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"header": {"status": 0}, "results": results}
+
+        session = mock.MagicMock()
+        session.post.return_value = _Resp()
+        pool = KeyPool(["k"])
+        with mock.patch("core.engines.make_session", return_value=session):
+            return SauceNaoEngine(pool).search(b"img")
+
+    def test_source_link_becomes_the_url(self) -> None:
+        items = self._search(
+            [
+                {
+                    "header": {"similarity": "92.5", "thumbnail": "https://img/1.jpg"},
+                    "data": {
+                        "ext_urls": ["https://gelbooru.com/index.php?page=post&s=view&id=7452888"],
+                        "source": "https://www.pixiv.net/artworks/12345678",
+                        "title": "",
+                        "author_name": "someone",
+                    },
+                }
+            ]
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].url, "https://www.pixiv.net/artworks/12345678")
+        self.assertEqual(items[0].title, "")
+        self.assertEqual(items[0].status, "match")
+
+    def test_plain_text_source_stays_a_title(self) -> None:
+        items = self._search(
+            [
+                {
+                    "header": {"similarity": "80", "thumbnail": "https://img/1.jpg"},
+                    "data": {
+                        "ext_urls": ["https://mangadex.org/chapter/abc"],
+                        "source": "My Darling Lion",
+                    },
+                }
+            ]
+        )
+        self.assertEqual(items[0].url, "https://mangadex.org/chapter/abc")
+        self.assertEqual(items[0].title, "My Darling Lion")
+
+    def test_title_wins_over_source_for_the_title(self) -> None:
+        items = self._search(
+            [
+                {
+                    "header": {"similarity": "80"},
+                    "data": {
+                        "ext_urls": ["https://gelbooru.com/index.php?id=1"],
+                        "source": "https://x.com/someone/status/1/photo/2",
+                        "title": "作品名",
+                    },
+                }
+            ]
+        )
+        self.assertEqual(items[0].title, "作品名")
+        # X 的看图页尾巴照样要剥掉，跟别处的归一规则一致。
+        self.assertEqual(items[0].url, "https://x.com/someone/status/1")
+
+    def test_without_source_falls_back_to_ext_urls(self) -> None:
+        items = self._search(
+            [
+                {
+                    "header": {"similarity": "85.6"},
+                    "data": {"ext_urls": ["https://gelbooru.com/index.php?id=7452888"]},
+                }
+            ]
+        )
+        self.assertEqual(items[0].url, "https://gelbooru.com/index.php?id=7452888")
+        self.assertEqual(items[0].title, "")
+
+

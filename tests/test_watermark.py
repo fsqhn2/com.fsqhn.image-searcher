@@ -178,6 +178,44 @@ class WatermarkPrimaryTest(unittest.TestCase):
         self.assertEqual(info["watermark_url"], "https://x.com/Sakana_Yudan")
         self.assertEqual(info["watermark_weak"], "")
 
+    def test_platform_name_reading_is_not_the_watermark(self) -> None:
+        """候选图上压着「@小红书」：那是平台名，不是这张图里的人（c1d6）。"""
+        _module, plugin = _plugin()
+        info: dict = {}
+        plugin._apply_watermark_primary(
+            info,
+            [
+                {
+                    "source": "vision-候选1-左中部",
+                    "raw": "@小红书",
+                    "handle": "小红书",
+                    "url": "",
+                    "state": "ok",
+                }
+            ],
+        )
+        self.assertEqual(info, {})
+
+    def test_platform_reading_loses_to_a_real_one(self) -> None:
+        _module, plugin = _plugin()
+        info: dict = {}
+        plugin._apply_watermark_primary(
+            info,
+            [
+                {"source": "vision-候选1", "raw": "@抖音", "handle": "抖音", "state": "ok"},
+                {
+                    "source": "vision-original",
+                    "raw": "@yuyuioioih",
+                    "handle": "yuyuioioih",
+                    "url": "https://x.com/yuyuioioih",
+                    "state": "missing",
+                    "note": "查无此号",
+                },
+            ],
+        )
+        self.assertEqual(info["watermark_handle"], "yuyuioioih")
+        self.assertNotIn("抖音", str(info.get("watermark") or ""))
+
     def test_hit_reading_always_wins(self) -> None:
         """核到帖子的读法就是结论，哪怕它的画像被判过不像。"""
         _module, plugin = _plugin()

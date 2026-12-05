@@ -6,7 +6,7 @@ import re
 from urllib.parse import urlparse
 
 from .engines import Candidate, downgrade_kind, is_avatar_hit
-from .extract import dead_site, is_avatar_image, is_forum_page, split_repost_title
+from .extract import dead_site, is_avatar_image, is_forum_page, is_x_platform, split_repost_title
 from .tasks import SearchOutcome, SearchTask
 from . import gallery, handles, paywall
 from .hosts import matched_token
@@ -306,6 +306,35 @@ def _fans_text(count: int) -> str:
     return str(count)
 
 
+def grok_error_brief(error: str) -> str:
+    """Grok 的原始报错 → 群里能看的一句人话。
+
+    中转站的报错原文长这样：``调用 grok-4.7 失败：HTTP 403：{"error":{"message":
+    "Insufficient user quota, remaining quota: ¥-0.007248 (request id: …)``。整段贴进
+    群既看不懂，也把账号余额和 request id 摆到群里（11-28 那批 10 单每单都贴了一遍）。
+    分类只按错误里稳定出现的词做，认不出的一律降成「没跑通」，原文只进日志。
+    """
+    text = str(error or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if "先不试" in text:
+        return "额度用完了，过一会儿再试"
+    if "quota" in low or "insufficient" in low or "余额" in text:
+        return "额度用完了"
+    if "401" in text or "403" in text or "unauthorized" in low or "invalid api key" in low:
+        return "中转站没认这个 key"
+    if "429" in text or "rate limit" in low:
+        return "中转站限流了"
+    if "超时" in text or "没响应" in text or "timeout" in low:
+        return "中转站没响应"
+    if "连不上" in text or "connection" in low:
+        return "中转站连不上"
+    if "没有配置" in text or "没有原图" in text:
+        return text
+    return "没跑通"
+
+
 def _repost_handles(info: dict, key: str) -> list[str]:
     """搬运站反查里那些号：挡掉「UID 1856233540」这类脏值。
 
@@ -598,6 +627,10 @@ def _name_hunt_lines(outcome: SearchOutcome) -> list[str]:
     for item in profiles[:4]:
         platform = str(item.get("platform") or "").strip()
         handle = str(item.get("handle") or "").strip()
+        # 解析阶段已经挡过一次，这里再挡一次是为了已落盘的旧摘要：11-28 那批的
+        # `profiles` 里存着 `Instagram/popular`，重放和「更多」都会原样印出来。
+        if handles.is_page_segment(platform, handle):
+            continue
         account = str(item.get("name") or "").strip()
         fans = int(item.get("followers") or 0)
         url = str(item.get("url") or "").strip()
@@ -630,8 +663,22 @@ def _name_hunt_lines(outcome: SearchOutcome) -> list[str]:
             parts.append(label)
         else:
             parts.append(f"{platform} {handle}".strip())
+    if not parts:
+        # 全都过滤掉了（只剩下站内功能页）：宁可不说这条线索，也别写个空列表。
+        return []
+    origin = str(info.get("source") or "").strip()
+    if origin == "水印":
+        origin_text = "是图上水印读出来的"
+    elif origin == "名字是模型读出来的":
+        origin_text = "是模型读出来的"
+    elif origin:
+        origin_text = origin
+    else:
+        origin_text = "是从标题里读出来的"
+    if not origin_text.startswith(("是", "来自", "从")):
+        origin_text = f"是{origin_text}"
     lines = [
-        f"🔎 按名字找出这些主页（名字「{name}」是从标题里读出来的）：" + " / ".join(parts),
+        f"🔎 按名字找出这些主页（名字「{name}」{origin_text}）：" + " / ".join(parts),
     ]
     scanned = int(info.get("x_scanned_posts") or 0)
     if verified_handle and scanned:
@@ -906,6 +953,20 @@ def _vision_pick_line(outcome: SearchOutcome) -> str:
         if pick is not None:
             label = "页面标了来源的那条"
     if pick is None:
+        # 再次优先 X 上带账号的那条：搬运站（masterfap.net 这类）只是把图抄了一遍，
+        # 点进去看不到人；X 上那条至少指向一个真实的号。4309 那单首屏摆的就是
+        # 距离 29 的搬运站，真正的线索在 X 上，却因为距离更远排到了后面。
+        pick = next(
+            (
+                item
+                for item in picks
+                if is_x_platform(item.platform) and (item.handle or "").strip()
+            ),
+            None,
+        )
+        if pick is not None:
+            label = "视觉挑中的、带账号的那条"
+    if pick is None:
         pick = min(picks, key=lambda item: item.distance if item.distance is not None else 999)
     if label == "最接近的一条":
         nearest = min(
@@ -932,11 +993,12 @@ def _downgraded_pick_line(outcome: SearchOutcome) -> str:
     pool = [
         item
         for item in outcome.candidates
-        if downgrade_kind(item) in {"repost", "request", "aggregator"} and (item.url or "").strip()
+        if downgrade_kind(item) in {"repost", "request", "aggregator", "shop", "index"}
+        and (item.url or "").strip()
     ]
     if (
         best is not None
-        and downgrade_kind(best) in {"repost", "request", "aggregator"}
+        and downgrade_kind(best) in {"repost", "request", "aggregator", "shop", "index"}
         and (best.url or "").strip()
     ):
         pick = best
@@ -1133,6 +1195,13 @@ def _vision_watermark_line(outcome: SearchOutcome) -> str:
             # 同名号已被封禁：附主页只会让人以为「人找到了」，点开却是空白页。
             lines.append(
                 f"🔎 图上水印：{text}（视觉模型识别，可能读错；同名号已被 X 封禁，别当线索）"
+            )
+        elif state == "missing":
+            # X 上根本没有这个号：附链接只会让人点开一个 404，还把别的平台的
+            # 真线索挤到后面（d268 读出 F077、x.com/F077 查无此号，微博上那个
+            # 同名号才是这条水印真正的去处）。
+            lines.append(
+                f"🔎 图上水印：{text}（视觉模型识别；X 上没有这个号，可能只在别的平台用）"
             )
         elif url:
             lines.append(f"🔎 图上水印：{text}（视觉模型识别，可能读错，可点开核对）：{url}")
@@ -1456,13 +1525,29 @@ def _best_block_core(outcome: SearchOutcome, *, skip_grok: bool = False, detail:
         # 事，合成一行，别在群里摆两行重复的话。
         reposted = any(downgrade_kind(item) == "repost" for item in outcome.candidates)
         aggregated = any(downgrade_kind(item) == "aggregator" for item in outcome.candidates)
+        # 命中的是网店商品页：店家用这张图卖货，图就是同一张，但人不在那儿。
+        # 单写「未找到」会让人以为连相似图都没有（d268 那单就是这么被吐槽
+        # 「查到网店去了」的），得把这件事说透。
+        shopped = any(downgrade_kind(item) == "shop" for item in outcome.candidates)
+        # 命中的是 booru 索引站：页里有这张图（指纹也对得上），但那页是索引/转载页，
+        # 站点自己不写作者。单写「未找到」会让人以为连链接都没有（537d 那单首屏只
+        # 有三行，读起来像找到了），得把这层关系说清楚。
+        indexed = any(downgrade_kind(item) == "index" for item in outcome.candidates)
         lines = [
             "⚠️ 未找到可靠出处：只找到内容号发的同款，证明不了是本人。"
             if aggregated
             else (
-                "⚠️ 未找到可靠出处：只找到别的网站的转发，没能找到原始出处。"
-                if reposted
-                else "⚠️ 未找到可靠出处"
+                "⚠️ 未找到可靠出处：命中的是网店在卖同款，商品图不等于作者。"
+                if shopped
+                else (
+                    "⚠️ 未找到可靠出处：命中的是插画索引站上的一张同图，站点没标来源。"
+                    if indexed
+                    else (
+                        "⚠️ 未找到可靠出处：只找到别的网站的转发，没能找到原始出处。"
+                        if reposted
+                        else "⚠️ 未找到可靠出处"
+                    )
+                )
             )
         ]
         # 读到 pixiv 作品号时，出处其实已经有了：转载站那一条只是「这张图也被搬过」。
@@ -1511,10 +1596,11 @@ def _best_block_core(outcome: SearchOutcome, *, skip_grok: bool = False, detail:
         elif vision.get("error"):
             lines.append(f"视觉复核没做完：{vision['error']}")
         if grok and not skip_grok:
-            if grok.get("error") and grok.get("tier") != "none":
-                lines.append(f"Grok 找人没做完：{grok['error']}")
-            elif grok.get("error"):
-                lines.append(f"Grok 找人没做成：{grok['error']}")
+            grok_brief = grok_error_brief(str(grok.get("error") or ""))
+            if grok_brief and grok.get("tier") != "none":
+                lines.append(f"Grok 找人没做完：{grok_brief}")
+            elif grok_brief:
+                lines.append(f"Grok 找人没做成：{grok_brief}")
             else:
                 lines.append(GROK_QUIET_NOTE)
         if avatars:
@@ -1523,20 +1609,25 @@ def _best_block_core(outcome: SearchOutcome, *, skip_grok: bool = False, detail:
             lines.append(
                 f"另有 {len(avatars)} 条是站点账号头像{where}：指纹对上了，但那是头像不是原帖，点开页面通常看不到这张图。"
             )
+        total = int(outcome.total_candidates or 0)
         if suspects:
             # 「疑似同图」会把 20 多距离的照骗说成同一张：实际多是同角色、同款服装
             # 的另一个人，写清楚免得以为快找到了。
             low = min((item.distance for item in suspects if item.distance is not None), default=None)
             high = max((item.distance for item in suspects if item.distance is not None), default=None)
             gap = f"（指纹距离 {low}～{high}）" if low is not None and high is not None and low != high else ""
+            # 这两句原来是分开的两行：「另有 8 条…」紧跟「共收到 68 条结果」，
+            # 读者会先看到 8、再看到 68，不知道差的 60 条去哪了。并成一句，
+            # 总数放到括号里当补充口径。
+            tail = f"备选全在参考区（共 {total} 条）。" if total else "见参考区。"
             if gap:
                 lines.append(
-                    f"另有 {len(suspects)} 条是同角色或同款服装的图{gap}，不是这张照片本身，见参考区。"
+                    f"另有 {len(suspects)} 条是同角色或同款服装的图{gap}，不是这张照片本身；{tail}"
                 )
             else:
-                lines.append(f"另有 {len(suspects)} 条是同角色或同款服装的图，不是这张照片本身，见参考区。")
-        if outcome.total_candidates:
-            lines.append(f"共收到 {outcome.total_candidates} 条结果，见参考区。")
+                lines.append(f"另有 {len(suspects)} 条是同角色或同款服装的图，不是这张照片本身；{tail}")
+        elif total:
+            lines.append(f"共收到 {total} 条结果，见参考区。")
         # 候选落在付费图包页时点一句：这类图公开索引里本来就没有原帖。
         paid_pack = _paid_pack_line(outcome)
         if paid_pack:
@@ -2197,8 +2288,8 @@ def _grok_miss_entry(outcome: SearchOutcome) -> str:
     """没找到时 Grok 那一条：它换了哪些搜法、核了几条帖子、最近差多少。"""
     grok = outcome.grok or {}
     if not grok.get("ok") or grok.get("tier") == "none":
-        error = str(grok.get("error") or "").strip()
-        return f"🔎 Grok 找人没做完：{error}" if error else ""
+        brief = grok_error_brief(str(grok.get("error") or ""))
+        return f"🔎 Grok 找人没做完：{brief}" if brief else ""
     hints = int(grok.get("hints") or 0)
     tools = _grok_tool_text(list(grok.get("tools") or []))
     checked = int(grok.get("checked_posts") or 0)

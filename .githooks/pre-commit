@@ -1,0 +1,11 @@
+#!/bin/sh
+# 提交前门禁：AGENTS.md 行数、入口装饰器、PIL 全局、密钥字面量。
+# 规则在 rules.toml，脚本在 scripts/check_guardrails.py。
+set -e
+root="$(git rev-parse --show-toplevel)"
+cd "$root" || exit 1
+python scripts/check_guardrails.py --root . || {
+    echo ""
+    echo "提交被拦下：先修上面的问题。确认无碍时用 git commit --no-verify 跳过。"
+    exit 1
+}

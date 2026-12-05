@@ -224,12 +224,13 @@ VISION_DOWNGRADE_PREFIX = "视觉复核"
 
 
 def downgrade_kind(item: Candidate | None) -> str:
-    """这条候选是不是被降级过，以及因为什么：vision / repost / request / 空。
+    """这条候选是不是被降级过，以及因为什么：vision / repost / request / index / 空。
 
-    命中距离再近也不算「找到了」的三种情况都走这里：视觉复核挑中的落点不是原帖、
-    搬运页上确实有这张图但那是转载、命中的是别人在求图的帖子。文案侧按这个字段
-    决定要不要走「未找到」分支——以前只认 note 里有没有「视觉复核」几个字，
-    新加的两种降级写进去也对不上，回复里仍按找到了展示。
+    命中距离再近也不算「找到了」的几种情况都走这里：视觉复核挑中的落点不是原帖、
+    搬运页上确实有这张图但那是转载、命中的是别人在求图的帖子、命中的是 booru
+    索引站（页里有图但站点不标来源）。文案侧按这个字段决定要不要走「未找到」
+    分支——以前只认 note 里有没有「视觉复核」几个字，新加的几种降级写进去也对不上，
+    回复里仍按找到了展示。
     """
     if item is None:
         return ""
@@ -1287,10 +1288,20 @@ class SauceNaoEngine:
             except (TypeError, ValueError):
                 similarity = 0.0
             urls = detail.get("ext_urls") or []
-            url = clean_url(str(urls[0])) if urls else ""
+            # booru 条目常把原帖写在 `source` 里（pixiv 作品页、作者主页），而
+            # `ext_urls[0]` 只是它在索引站的那一页。537d 那单 gelbooru 的返回里
+            # 没有 source，取到的就是索引页；有 source 的时候要顺着它追到原帖，
+            # 否则等于把作者的地址丢在原地。source 是纯文本（作品名之类）时不能
+            # 当地址用，只能像原来那样当标题。
+            source = str(detail.get("source") or "").strip()
+            source_link = (
+                clean_url(source) if source.lower().startswith(("http://", "https://")) else ""
+            )
+            url = source_link or (clean_url(str(urls[0])) if urls else "")
             if not url:
                 continue
-            title = str(detail.get("title") or detail.get("source") or "")
+            title = str(detail.get("title") or ("" if source_link else source))
+
             thumb = str(header_item.get("thumbnail") or "")
             handle = str(detail.get("twitter_user_handle") or "")
             name = str(detail.get("author_name") or detail.get("member_name") or detail.get("creator") or "")
@@ -1420,6 +1431,7 @@ def verify_candidate(
     proxy: ProxySpec = "",
     timeout: float = 12.0,
     allow_nets: tuple = (),
+    target_ratio: float | None = None,
 ) -> Candidate:
     """下载候选图并比对指纹，就地更新 status / distance。
 
@@ -1429,6 +1441,8 @@ def verify_candidate(
     - 下载失败或没有图片地址：保持 unverified
 
     ``allow_nets`` 是额外放行的地址段（fake-ip 场景），原样透传给下载层。
+    ``target_ratio`` 是原图的宽高比：给了就按它把候选裁一刀再比（同一张图被
+    裁掉一截时，原样距离能到 30 上下，裁完就对上了），距离取两者里近的那个。
     """
     if candidate.status in {"match", "suspect"} and candidate.similarity is not None:
         return candidate
@@ -1448,7 +1462,7 @@ def verify_candidate(
             candidate.note = f"{candidate.platform or '该平台'}要登录才给图，取不到"
             return candidate
 
-    from .hashing import dhash, hamming
+    from .hashing import measure
 
     try:
         raw = download_image_multi(
@@ -1469,14 +1483,17 @@ def verify_candidate(
             candidate.note = f"候选图下载失败：{str(exc)[:60]}"
             return candidate
 
-    candidate_hash = dhash(raw)
-    if candidate_hash is None:
+    measured = measure(raw, target_hash, target_ratio)
+    if measured is None:
         candidate.status = "unverified"
         candidate.note = "候选图无法解码"
         return candidate
 
-    distance = hamming(target_hash, candidate_hash)
+    distance, cropped = measured
     candidate.distance = distance
+    # 距离是靠「按原图长宽比裁一刀」才拉近的，说明候选是同一张图但被裁过一截。
+    # 摊开写进说明：这条能当结论，但它不是原样的那张图，别让人以为距离本该是 0。
+    crop_note = "，按裁剪比对" if cropped else ""
     # 头像要按地址判，跟距离无关：距离 22 的「同一个人头像」照样不是帖子，
     # 视觉复核把它当命中只会让人点进主页对不上图。
     candidate.avatar = is_avatar_image(candidate.image_url)
@@ -1494,17 +1511,17 @@ def verify_candidate(
     elif distance <= threshold and page_kind and page_kind != "post":
         label = X_PAGE_LABELS.get(page_kind, "页面")
         candidate.status = "suspect"
-        candidate.note = f"指纹一致（距离 {distance}），但这是 X 的{label}，不是哪条帖子"
+        candidate.note = f"指纹一致（距离 {distance}{crop_note}），但这是 X 的{label}，不是哪条帖子"
     elif distance <= threshold and listing:
         # 列表页上那张是缩略图，点进去是整页图片列表，找不到对应那一篇。
         candidate.status = "suspect"
-        candidate.note = f"指纹一致（距离 {distance}），但这是{listing}，不是具体帖子"
+        candidate.note = f"指纹一致（距离 {distance}{crop_note}），但这是{listing}，不是具体帖子"
     elif distance <= threshold:
         candidate.status = "match"
-        candidate.note = f"指纹一致（距离 {distance}）"
+        candidate.note = f"指纹一致（距离 {distance}{crop_note}）"
     elif distance <= threshold + 6:
         candidate.status = "suspect"
-        candidate.note = f"疑似同图（距离 {distance}，可能被裁剪）"
+        candidate.note = f"疑似同图（距离 {distance}{crop_note}，可能被裁剪）"
     else:
         candidate.status = "mismatch"
         candidate.note = f"指纹不符（距离 {distance}）"

@@ -24,6 +24,8 @@ _X_HOSTS = ("x.com", "twitter.com")
 IG_SHORTCODE_RE = re.compile(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]{5,20})")
 
 X_STATUS_RE = re.compile(r"^https?://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{2,20})(?:/status/|/?)", re.I)
+# 同一帖的看图页尾巴：/photo/2、/video/1。去掉才是帖子本身的地址。
+_X_MEDIA_TAIL = re.compile(r"/(?:photo|video)/\d+/?$", re.I)
 HANDLE_RE = re.compile(r"@([A-Za-z0-9_]{2,20})")
 SOTWE_TITLE_SUFFIX_RE = re.compile(r"\s*[-–—]\s*(?:Twitter|X).*$", re.I)
 # X 帖子的搜索结果标题长这样：`□카🕯 on X: "그러니까 …"`。后面那半截是正文，
@@ -500,6 +502,20 @@ def listing_entry_link(html: str = "", image_url: str = "", page_url: str = "") 
     return ""
 
 
+def looks_like_domain(word: str = "") -> bool:
+    """这串东西看着像域名（``MasterFap.net``），而不是某个人的账号。
+
+    水印里压着站名时，点号会被当成 ``@id.Name`` 那种分隔符拆出后半截：
+    ``MasterFap.net`` → ``Net`` → 拼成 ``x.com/Net``，再顺着这个「号」去微博
+    搜人，整条污染链都是这么来的（s-20261130-1235-4309）。X 的 handle 里本来
+    就不能有小数点，所以带点、后半截又是常见后缀的一律不当账号。
+    """
+    value = str(word or "").strip()
+    if not value or "." not in value:
+        return False
+    return bool(re.fullmatch(r"[\w.-]+\.[A-Za-z]{2,6}", value))
+
+
 def is_site_name(word: str = "", urls: list[str] | None = None) -> bool:
     """这个词是不是候选站点自己的名字。
 
@@ -791,10 +807,21 @@ def relevance_rank(url: str = "", source: str = "") -> int:
 
 
 def clean_url(url: str) -> str:
-    """去掉常见追踪参数，并解码一次。"""
+    """去掉常见追踪参数，并解码一次。
+
+    X 的帖子常带 ``/photo/2``、``?lang=da`` 这类尾巴：那是同一条帖的看图页，
+    原样摆出来点进去只看得到一张图，也容易被当成「另一条帖」去重（s-20261203-0916-5aac
+    的结论就长成 ``…/status/2124807087880589769/photo/2``）。
+    """
     if not url:
         return ""
-    return unquote(url.strip())
+    raw = unquote(url.strip())
+    parsed = urlparse(raw)
+    if is_host(parsed.netloc.lower(), _X_HOSTS):
+        path = _X_MEDIA_TAIL.sub("", parsed.path)
+        if path != parsed.path or parsed.query:
+            return f"{parsed.scheme}://{parsed.netloc}{path}"
+    return raw
 
 
 def is_crawler_placeholder(url: str) -> bool:

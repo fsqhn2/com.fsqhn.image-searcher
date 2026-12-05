@@ -23,6 +23,7 @@ from typing import Any
 import requests
 
 from .httpclient import make_session
+from . import handles
 
 # 检索结果里常被当成 handle 抓到的路径词，不是账号。
 NOISE_HANDLES = frozenset(
@@ -656,7 +657,9 @@ _PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
     (
         "Instagram",
         re.compile(r"(?<![A-Za-z0-9-])instagram\.com/([A-Za-z0-9_.]{2,30})", re.I),
-        frozenset({"p", "reel", "reels", "explore", "accounts", "tv", "stories", "share"}),
+        # 站内功能页（popular / directory / p / reel…）不是账号，名单在 handles 里
+        # 统一维护：渲染侧那条线索也要用同一份。
+        handles.PAGE_SEGMENTS["Instagram"],
     ),
     ("TikTok", re.compile(r"(?<![A-Za-z0-9-])tiktok\.com/@([A-Za-z0-9_.]{2,30})", re.I), frozenset()),
     (

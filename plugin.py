@@ -68,6 +68,7 @@ from .core.extract import (
     is_x_post_page,
     listing_entry_link,
     listing_page_kind,
+    looks_like_domain,
     page_main_image,
     pixiv_artwork_url,
     pixiv_filename_hint,
@@ -82,6 +83,7 @@ from .core.gallery import (
     is_author_page_site,
     is_content_site,
     is_gallery_site,
+    is_index_site,
     is_help_page,
     is_repost_site,
     is_shop_site,
@@ -89,7 +91,7 @@ from .core.gallery import (
     social_links_from_html,
 )
 from .core import weibopost
-from .core.hashing import dhash, hamming, prepare_upload
+from .core.hashing import aspect_ratio, dhash, hamming, measure, prepare_upload
 from .core.httpclient import (
     HttpError,
     decode_body,
@@ -142,6 +144,28 @@ def _read_command_names() -> tuple[str, list[str]]:
 
 COMMAND, ALIASES = _read_command_names()
 _COMMAND_PATTERN = build_command_pattern([COMMAND, *ALIASES])
+# 工具描述决定 planner 敢不敢调：11-27 群里有人对着图说「你自己搜」，模型就把它当成了
+# 搜图请求，插件跑了一分钟、往群里丢了张没结果的卡片。所以命中条件写在最前面，
+# 「只是让你自己上网查」那类说法明确划进不要用的场合。
+IMAGE_SEARCH_BRIEF = (
+    "只在用户明确要查这张图的出处／来源／画师，或直接说「找鸡」「找来源」时使用；"
+    "「你自己搜」「搜一下」这类没有指向图片出处的说法不要用。"
+)
+IMAGE_SEARCH_DETAILED = (
+    "对聊天里的某张图片做以图搜图，反查原始出处与账号。\n"
+    "**使用条件（不满足就别调）**：\n"
+    "① 用户明确表达要查这张图的出处／来源／原图／画师／作者是谁／这张图哪来的，"
+    "或者直接说「找鸡」「找来源」；\n"
+    "② 上下文里确实有一张图可搜：用户这条消息带的图、用户引用的图，或能指名 msg_id 的图。\n"
+    "**不要用的场合**：「你自己搜」「搜一下」「去查查」这类只是让机器人自己上网找资料、"
+    "并没有指向图片出处的说法；用户只是在评价图片好不好看；上一轮结论已经给过、用户没要重搜。"
+    "这些情况用 web_search 或直接回话，不要动本工具——它会真的跑一分钟并往群里发一条结果。\n"
+    "规则：上下文里每条消息都带 <message msg_id=\"...\">，想搜哪张图就把那条消息的 msg_id 传进来，"
+    "几小时前的图也能取；不传时依次取「用户引用的图」和「当前会话最近 3 分钟内收到的图」。"
+    "搜索通常要 1 分钟上下（开了深度检索更久），因此本工具立即返回 task_id，不等待结果。"
+    "返回后请告诉用户「正在搜索，约 1 分钟」，稍后再调用 search_status 取结果。"
+    "本工具只返回文字摘要，不会发图片。"
+)
 _MORE_PATTERN = build_more_pattern(["更多", "more"])
 # 只含媒体占位符的消息（如 "[image]"），用于接住等待中的单图消息
 _CAPTURE_PATTERN = r"^(?:\[[^\]]*\]\s*)+$"
@@ -1509,6 +1533,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
         self._tasks: TaskStore | None = None
         self._result_cache: resultcache.ResultCache | None = None
         self._pools: dict[str, KeyPool] = {}
+        # Grok 那边 403「额度用完」时，换模型、重试都不可能成：记一个截止时间，
+        # 到点前整段跳过，省掉每单 3 次请求和 2 秒间隔（11-28 那批每单都白跑一趟）。
+        self._grok_blocked_until: float = 0.0
         self._engines: dict[str, Any] = {}
         self._background: set[asyncio.Task] = set()
         self._pending: dict[tuple[str, str], float] = {}
@@ -2257,6 +2284,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
         # 「怎么找的」记录：每一步的触发与结果，最后只进「更多」。
         trace: list[dict] = []
         target_hash = dhash(raw)
+        # 原图的长宽比：候选要是「同一张图被裁掉一截」，光比指纹会差到 30 上下，
+        # 按这个比例把候选裁一刀再比才认得出来（s-20261130-1235-4309）。
+        target_ratio = aspect_ratio(raw)
         upload, _mime = prepare_upload(raw)
 
         cache = self._result_cache
@@ -2371,10 +2401,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
                     item.note = "插画路线参考，未做指纹比对"
             candidates = [item for name in names for item in grouped.get(name, [])]
         else:
-            await self._verify(candidates, grouped, names, target_hash)
+            await self._verify(candidates, grouped, names, target_hash, target_ratio)
             # 命中落在站点的标签／分类列表页上时，那不是出处：页面本身是一整页缩略图。
             # 顺着那张缩略图找到它所属的那篇帖子，再核一次指纹，对上了才当结论。
-            expanded = await self._expand_listing_pages(candidates, target_hash)
+            expanded = await self._expand_listing_pages(candidates, target_hash, target_ratio)
             if expanded:
                 candidates.extend(expanded)
             self._trace(
@@ -2390,7 +2420,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             # 候选落在平台搜索页（`search.bilibili.com/all?keyword=…`）时，页面本身
             # 解析不出发布者；用页面上的关键词反解出具体账号，再用指纹实锤。
             resolved, resolve_state, resolve_note = await self._resolve_search_pages(
-                candidates, target_hash
+                candidates, target_hash, target_ratio
             )
             if resolved:
                 candidates.extend(resolved)
@@ -2909,6 +2939,29 @@ class ImageSearcherPlugin(MaiBotPlugin):
             best.downgrade = "repost"
             best.note = "搬运页命中：这页上确实有这张图，但那是转载，不是作者发的"
 
+        # 命中的是网店在卖同款：店家的商品图就是这张，指纹自然对得上，但页面是
+        # 店家不是作者。s-20261202-1057-d268 就把 yami.com 的商品页当成了结论，
+        # 首屏写着「平台：yami.com」「名字：Love Apron Butterfly …」，顺着这条
+        # 标题抽出来的 Lingerie / Butterfly 全是商品名里的词。降成线索，别让
+        # 网店冒充出处。
+        if (
+            best is not None
+            and best.status == "match"
+            and not (best.handle or "").strip()
+            and is_shop_site(best.url or "", best.platform or "")
+        ):
+            self._vlog("网店商品页命中，降级成线索：%s", best.platform or best.url)
+            best.status = "suspect"
+            best.downgrade = "shop"
+            best.note = "网店商品页：这页上确实有这张图，但那是店家在用，不是作者发的"
+
+        # 命中的是 booru 索引站（gelbooru／danbooru／yande.re…）：这类站把 pixiv
+        # 上的画搬过来存一份，页面有图有标签，却不写作者。537d 那单 SauceNAO
+        # 85.6% 落在 gelbooru post 7452888，原始返回里连 source 都没有，首屏三行
+        # 「平台／相似度／链接」看着就像找到了，点进去是个没署名的转载页。
+        if self._demote_index_site(best):
+            self._vlog("索引站命中，降级成线索：%s", best.platform or best.url)
+
         # 结论落到人身上之后，再去她自己的付费页确认这一期卖在哪。图包里的图
         # 公开渠道搜不到，Patreon／FANBOX 的公开列表是唯一能给到底的地方。
         paywall_info: dict[str, Any] | None = None
@@ -3186,6 +3239,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
                             else ""
                         ),
                         skip_weibo=weibo_searched,
+                        watermark_names=self._watermark_name_set(vision_info),
                     ),
                     timeout=name_budget,
                 )
@@ -3207,6 +3261,24 @@ class ImageSearcherPlugin(MaiBotPlugin):
             )
             if (name_hunt_info or {}).get("status") == "hit":
                 best = self._promote_name_hit(best, name_hunt_info or {})
+
+        else:
+            # 名字腿没跑时的原因。以前这段 else 挂在「按名字查付费页」那个 if 上，
+            # 只要付费页那段不跑就补一条 skip，1f93 的 trace 里因此同时出现
+            # 「ran：搜到 2 个主页」和「skip：已经有指纹对上的结论」，自相矛盾。
+            if not name_hunt_on:
+                name_trace_note = "按名字找号关着"
+            elif not name_candidates:
+                name_trace_note = "标题里没有可用的名字"
+            elif (
+                best is not None
+                and best.status == "match"
+                and (best.handle or "").strip()
+            ):
+                name_trace_note = "已经有指纹对上的结论，不用再按名字找"
+            else:
+                name_trace_note = "这一步没跑（没有可用的名字或原图）"
+            self._trace(trace, "按名字找号", "skip", name_trace_note)
 
         # 按名字认到的号也拿去查付费页：结论停在内容号／图集站、标题里又没有署名时，
         # 上面那段没有号可查，整段等于没跑。411f 的 @Kuukow002 就是按名字找到的，
@@ -3246,14 +3318,6 @@ class ImageSearcherPlugin(MaiBotPlugin):
                             f"{str(((paywall_info or {}).get('post') or {}).get('title') or '')[:40]}"
                         )
                         break
-        else:
-            if not name_hunt_on:
-                name_trace_note = "按名字找号关着"
-            elif not name_candidates:
-                name_trace_note = "标题里没有可用的名字"
-            else:
-                name_trace_note = "已经有指纹对上的结论，不用再按名字找"
-            self._trace(trace, "按名字找号", "skip", name_trace_note)
 
         # 标题里的名字再去 B 站反查一遍：B 站是 X 之外唯一能拿公开图核指纹的平台
         # （检索结果里的投稿封面）。图集站/搬运站的页面一个账号都不挂时，名字就是
@@ -3312,7 +3376,15 @@ class ImageSearcherPlugin(MaiBotPlugin):
                     },
                 )
         else:
-            self._trace(trace, "B站按名字", "skip", "已经有指纹对上的结论，不用再按名字找")
+            # 原因要按实际没跑的那一步写：以前这里写死「已经有指纹对上的结论」，
+            # 而 c1d6 根本没有结论，只是一句名字都没抽出来。
+            if not name_candidates:
+                bili_note = "没有可查的名字"
+            elif not upload or target_hash is None:
+                bili_note = "没有原图可比，跳过"
+            else:
+                bili_note = "已经有指纹对上的结论，不用再按名字找"
+            self._trace(trace, "B站按名字", "skip", bili_note)
 
         # 候选 URL 里写明的其它平台账号（TikTok / IG / B站 / 微博）全部收成线索：
         # 以前这些号只写进 `Candidate.handle`，没有任何反查读它。能核图的（B 站投稿
@@ -3526,6 +3598,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         grouped: dict[str, list[Candidate]],
         names: list[str],
         target_hash: int | None,
+        target_ratio: float | None = None,
     ) -> None:
         section = self.config.plugin
         deep = bool(section.deep_scan)
@@ -3573,6 +3646,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 self._proxy(),
                 section.download_timeout,
                 self._fake_ip_nets(),
+                target_ratio,
             )
 
         results = await asyncio.gather(
@@ -3588,7 +3662,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
     _LISTING_FETCH_TIMEOUT = 12
 
     async def _expand_listing_pages(
-        self, candidates: list[Candidate], target_hash: int | None
+        self,
+        candidates: list[Candidate],
+        target_hash: int | None,
+        target_ratio: float | None = None,
     ) -> list[Candidate]:
         """命中落在站点列表页上时，从这一页里挖出那张图所属的具体帖子。
 
@@ -3678,6 +3755,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
                         self._proxy(),
                         section.download_timeout,
                         self._fake_ip_nets(),
+                        target_ratio,
                     ),
                 )
             except Exception as error:  # noqa: BLE001 - 验证失败只是少一条
@@ -3711,7 +3789,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
     _SEARCH_PAGE_BUDGET = 45.0
 
     async def _resolve_search_pages(
-        self, candidates: list[Candidate], target_hash: int | None
+        self,
+        candidates: list[Candidate],
+        target_hash: int | None,
+        target_ratio: float | None = None,
     ) -> tuple[list[Candidate], str, str]:
         """候选落在平台搜索页时，用页面上的关键词反解出具体账号，再用指纹实锤。
 
@@ -3760,7 +3841,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
             if remaining < 4:
                 notes.append(f"「{keyword}」反解到 {len(accounts)} 个号，来不及核指纹")
                 break
-            distances = await self._search_page_distances(accounts, target_hash, remaining)
+            distances = await self._search_page_distances(
+                accounts, target_hash, remaining, target_ratio
+            )
             hit = searchpage.pick_hit(accounts, distances, threshold)
             measured = [value for value in distances.values() if value is not None]
             if hit is None:
@@ -3806,6 +3889,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
                         self._proxy(),
                         section.download_timeout,
                         self._fake_ip_nets(),
+                        target_ratio,
                     ),
                 )
             except Exception as error:  # noqa: BLE001 - 核不过就当没反解到，不影响整单
@@ -3860,7 +3944,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
             return []
 
     async def _search_page_distances(
-        self, accounts: list[dict[str, Any]], target_hash: int, budget: float | None = None
+        self,
+        accounts: list[dict[str, Any]],
+        target_hash: int,
+        budget: float | None = None,
+        target_ratio: float | None = None,
     ) -> dict[str, int | None]:
         """把每个号公开图与目标图的指纹距离都算出来（并发下载，整体限时）。
 
@@ -3873,10 +3961,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
             raw = await self._download(image)
             if not raw:
                 return image, None
-            other = dhash(raw)
-            if other is None:
+            measured = measure(raw, target_hash, target_ratio)
+            if measured is None:
                 return image, None
-            return image, hamming(target_hash, other)
+            return image, measured[0]
 
         images = [str(link) for account in accounts for link in (account.get("images") or [])]
         if not images:
@@ -3957,25 +4045,28 @@ class ImageSearcherPlugin(MaiBotPlugin):
             remaining = deadline - time.monotonic()
             if remaining < 8:
                 break
-            tried.append(name)
-            probe = await self._bilibili_probe(name, target_hash, remaining)
+            keyword = self._hunt_name_text(name)
+            if not keyword:
+                continue
+            tried.append(keyword)
+            probe = await self._bilibili_probe(keyword, target_hash, remaining)
             for account in probe.get("accounts") or []:
                 found.append(
                     {
                         "mid": str(account.get("mid") or ""),
                         "name": str(account.get("name") or ""),
                         "url": str(account.get("url") or ""),
-                        "keyword": name,
+                        "keyword": keyword,
                     }
                 )
             hit = probe.get("hit")
             if hit is None:
-                self._vlog("B 站按名字反查：%s 没对上指纹", name)
+                self._vlog("B 站按名字反查：%s 没对上指纹", keyword)
                 continue
             account, image, distance = hit
             row = {
                 "status": "hit",
-                "name": name,
+                "name": keyword,
                 "account": str(account.get("name") or ""),
                 "mid": str(account.get("mid") or ""),
                 "url": str(account.get("url") or ""),
@@ -4340,6 +4431,26 @@ class ImageSearcherPlugin(MaiBotPlugin):
         return is_x_platform(item.platform) and is_x_post_page(item.url)
 
     @staticmethod
+    def _demote_index_site(item: Candidate | None) -> bool:
+        """落在 booru 索引站上的命中降成线索，返回是否降了。
+
+        gelbooru／danbooru 这类站把别人的画搬过来存一份，页里有图、指纹对得上，
+        但作者字段要么为空、要么只指向站内画师页。537d 那单 SauceNAO 85.6% 落在
+        gelbooru，原始返回里连 ``source`` 都没有，首屏只剩平台名／相似度／链接，
+        读起来像找到了。已经有 handle 的不动——那说明已经追到人身上了。
+        """
+        if item is None or item.status != "match":
+            return False
+        if (item.handle or "").strip():
+            return False
+        if not is_index_site(item.url or "", item.platform or ""):
+            return False
+        item.status = "suspect"
+        item.downgrade = "index"
+        item.note = "插画索引站：这页上确实有这张图，但它是索引页，站点没标来源"
+        return True
+
+    @staticmethod
     def _pick_best(ordered: list[Candidate], prefer_pixiv: bool = False) -> Candidate | None:
         matches = [
             item
@@ -4550,6 +4661,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
         info["reason"] = vision.reason_of(text)
         info["watermark"] = vision.watermark_of(text)
         degraded: list[Candidate] = []
+        # 视觉挑中、但落点是转发页／平台页面而先降级的候选里，X 上带号的那几个
+        # 还有一条路：去翻这个号自己的带图帖，翻到原图才换结论。
+        hopeful: list[Candidate] = []
         for number in vision.parse_picks(text, len(images)):
             candidate = used[number - 1]
             if is_avatar_hit(candidate):
@@ -4581,10 +4695,15 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 )
                 info["downgraded"] += 1
                 degraded.append(candidate)
+                if verdict in {vision.VERDICT_REPOST, vision.VERDICT_UNTRACEABLE}:
+                    hopeful.append(candidate)
                 continue
             candidate.status = "vision"
             candidate.note = f"视觉复核：同一个人（{gap}）"
             info["picked"].append(candidate.image_url or candidate.url)
+
+        if hopeful:
+            await self._rescue_vision_repost(hopeful, upload, info, degraded)
 
         if degraded:
             info["sources"] = await self._gallery_sources(degraded)
@@ -4600,6 +4719,58 @@ class ImageSearcherPlugin(MaiBotPlugin):
             f" 错误={info['error']}" if info["error"] else "",
         )
         return info
+
+    async def _rescue_vision_repost(
+        self,
+        hopeful: list[Candidate],
+        upload: bytes | None,
+        info: dict[str, Any],
+        degraded: list[Candidate],
+    ) -> None:
+        """视觉挑中的落在转发页／平台页面时，先翻那个号的带图帖，翻到才换结论。
+
+        s-20261130-1235-4309：视觉挑中的四条是同一张照片的不同搬运版，其中一条
+        落在 ``x.com/moliyuYy/with_replies``。以前这里一句「转发页、图不是她发的」
+        就把它降成疑似，四条全降级、``best`` 变空，后面「视觉认人后翻带图帖核实」
+        那条路因为拿不到 best 一步都没跑。现在先把最接近的那个号翻一遍：命中就
+        换成那条帖子本身、升成 match；翻不到就保持降级，只当线索——用户 11-30
+        定的口径是「能查就往下查，但翻不到不能当结论」。
+        """
+        if not upload:
+            return
+        pool = [item for item in hopeful if (item.handle or "").strip().lstrip("@")]
+        if not pool:
+            return
+        # 每条单只翻一条：最接近的那个号最有可能是本人，多翻只是多花预算。
+        pool.sort(key=lambda item: item.distance if item.distance is not None else 999)
+        candidate = pool[0]
+        handle = (candidate.handle or "").strip().lstrip("@")
+        if not is_x_platform(candidate.platform) or not _X_HANDLE_RE.match(handle):
+            return
+        hit = await self._media_lookup(handle, upload)
+        if not hit or not hit.get("url"):
+            self._vlog(
+                "视觉转发页没翻到原帖：@%s（%s）",
+                handle,
+                str((hit or {}).get("error") or "带图帖里没有这张")[:80],
+            )
+            return
+        distance = int(hit.get("distance") or 0)
+        candidate.url = str(hit.get("url") or candidate.url)
+        candidate.image_url = str(hit.get("image") or candidate.image_url)
+        candidate.distance = distance
+        candidate.status = "match"
+        candidate.downgrade = ""
+        candidate.note = (
+            f"指纹一致（距离 {distance}）：视觉认人后翻 @{handle} 的带图帖子，找到这张"
+        )
+        if candidate in degraded:
+            degraded.remove(candidate)
+            info["downgraded"] = max(0, int(info.get("downgraded") or 0) - 1)
+        if candidate.image_url and candidate.image_url not in info["picked_images"]:
+            info["picked_images"].append(candidate.image_url)
+        info["picked"].append(candidate.image_url or candidate.url)
+        self._vlog("视觉转发页翻到原帖：@%s → %s（距离 %s）", handle, candidate.url, distance)
 
     async def _read_watermark(
         self,
@@ -4829,6 +5000,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
             account["author_page"] = parent
         return accounts
 
+    # 额度用完 / key 被拒时，10 分钟内不再碰 Grok：这不是网络抖动，换模型也没用。
+    _GROK_BLOCK_SECONDS = 600.0
+
     async def _grok_lookup(
         self, upload: bytes | None, candidates: list[Candidate] | None = None, reply_hint: str = ""
     ) -> dict[str, Any]:
@@ -4863,6 +5037,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
         }
         if upload is None:
             info["error"] = "没有原图，无法搜人"
+            return info
+        remaining_block = self._grok_blocked_until - time.monotonic()
+        if remaining_block > 0:
+            info["error"] = "上一次额度用完／key 被拒，这会儿先不试"
+            self._vlog("Grok 跳过：%s 秒后再试", int(remaining_block))
             return info
         key = (section.api_key or "").strip()
         if not key:
@@ -4937,7 +5116,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
         attempts: list[tuple[str, int]] = [(name, timeout) for name in models]
         started = time.time()
         payload: dict | None = None
+        tried: list[str] = []
         for index, (name, seconds) in enumerate(attempts):
+            tried.append(name)
             body = grok.build_payload(
                 name, data_url, hints=hints, repost_note=repost_note, reply_hint=trace
             )
@@ -4959,6 +5140,12 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 message = str(error)
                 # key 失效换模型也没用；超时、连不上、5xx、模型不存在都换下一个。
                 if isinstance(error, HttpError) and ("HTTP 401" in message or "HTTP 403" in message):
+                    # 额度用完 / key 被拒是账号级的事，换模型也是一样的结果：
+                    # 记下截止时间，后面几单直接跳过，别每单都打三次空枪。
+                    self._grok_blocked_until = time.monotonic() + self._GROK_BLOCK_SECONDS
+                    self._vlog(
+                        "Grok 停用 %s 秒：%s", int(self._GROK_BLOCK_SECONDS), message[:80]
+                    )
                     break
                 if not isinstance(
                     error,
@@ -4983,8 +5170,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 else:
                     self._vlog("Grok %s 没成（%s），换 %s", name, info["error"], next_name)
                 await asyncio.sleep(2)
-        if payload is None and len(models) > 1:
-            info["error"] = f"{info['error']}（试过 {'、'.join(models)}）"
+        if payload is None and len(tried) > 1:
+            # 只列真正试过的：403/401 是当场 break 的，不能把后面的模型也算进去
+            # （11-28 那批每单都写着「试过 grok-4.7、grok-4.6、grok-4.5」，实际只打了 4.7）。
+            info["error"] = f"{info['error']}（试过 {'、'.join(tried)}）"
         if payload is not None:
             result = grok.parse_output(payload, model=model)
             info.update(
@@ -5167,6 +5356,22 @@ class ImageSearcherPlugin(MaiBotPlugin):
             self._vlog("转发换成原帖：%s → %s（原作者 @%s）", former, candidate.url, tweet.handle)
             return True
         if not tweet.quote_url or not tweet.quote_handle:
+            # 回复帖自己没有配图：图只能来自被回复的那条，这条帖不是「发这张图的人」。
+            # 7d2a 那单就是这么错的——认的是「叶✌」一句回复（distance 0，图是别人
+            # 的），真正发这张图的人在旁边，只差 1。这种情况不能换人，只能降级，
+            # 让 `_pick_best` 重新挑一条自己带着图的。
+            if not tweet.media and tweet.reply_to_id:
+                former = f"@{tweet.handle}" if tweet.handle else "这条帖子"
+                note = f"{former} 这条是回复帖、自己没有配图，图来自被回复的那条，不能当原帖"
+                candidate.note = f"{candidate.note}；{note}" if candidate.note else note
+                candidate.status = "suspect"
+                self._vlog(
+                    "回复帖降级：%s 是回复帖、自己没配图（回复 %s/%s）",
+                    candidate.url,
+                    tweet.reply_to_handle or "-",
+                    tweet.reply_to_id,
+                )
+                return True
             return False
         if tweet.media:
             return False
@@ -5223,6 +5428,17 @@ class ImageSearcherPlugin(MaiBotPlugin):
             )
         except asyncio.TimeoutError:
             self._vlog("候选转发纠正超时：候选=%s 上限=%ss", len(targets), self._FOLLOW_BUDGET)
+        # 被降级的那条不能再当结论（7d2a：一条没配图的回复帖盖过了原作者）。
+        # 重新挑一次，桌上还有自带图的原帖就换成它。
+        if best is not None and best.status != "match":
+            repicked = self._pick_best(candidates)
+            if repicked is not best:
+                self._vlog(
+                    "结论换人：%s 不能当原帖，改取 %s",
+                    best.url,
+                    repicked.url if repicked else "（没有别的候选）",
+                )
+            return repicked
         return best
 
     async def _verify_tweet(self, ref: str, upload: bytes | None) -> dict[str, Any]:
@@ -5247,6 +5463,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         if mine is None:
             info["error"] = "原图解不出指纹"
             return info
+        upload_ratio = aspect_ratio(upload)
         distances: list[int] = []
         closest_url = ""
         closest_distance = 999
@@ -5254,10 +5471,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
             raw = await self._download(url)
             if not raw:
                 continue
-            other = dhash(raw)
-            if other is None:
+            # 帖子里若是原样宽版、用户手上是被裁过的一截，只比原样会判成不是这张。
+            measured = measure(raw, mine, upload_ratio)
+            if measured is None:
                 continue
-            distance = hamming(mine, other)
+            distance = measured[0]
             distances.append(distance)
             if distance < closest_distance:
                 closest_distance = distance
@@ -5685,20 +5903,34 @@ class ImageSearcherPlugin(MaiBotPlugin):
         """把「翻到这张图」的那条读法写成主结论字段，其余留作线索。"""
         if not results:
             return
-        primary = next((item for item in results if item.get("post")), None)
+        # 平台自己的名字不算人名：「@小红书」「抖音号 …」是平台压在候选图上的水印，
+        # 不是作者的昵称（c1d6 那条就是这么搜到小红书官方号的）。
+        usable = [
+            item
+            for item in results
+            if not handles.is_platform_name(item.get("raw"))
+            and not handles.is_platform_name(item.get("handle"))
+        ]
+        if not usable:
+            self._vlog(
+                "水印核对：%s 条读法全是平台名，不写主线",
+                len(results),
+            )
+            return
+        primary = next((item for item in usable if item.get("post")), None)
         if primary is None:
             # 没有核到帖子的：先挑画像说得过去的那条——读歪撞上的同名号排后面，
             # 免得把「不像」的读法写成首屏那条线索。
             primary = next(
                 (
                     item
-                    for item in results
+                    for item in usable
                     if item.get("source") == "vision" and not item.get("weak")
                 ),
                 None,
             )
         if primary is None:
-            primary = next((item for item in results if not item.get("weak")), results[0])
+            primary = next((item for item in usable if not item.get("weak")), usable[0])
         weak = str(primary.get("weak") or "").strip()
         vision_info["watermark"] = primary.get("raw") or ""
         vision_info["watermark_weak"] = weak
@@ -5976,9 +6208,19 @@ class ImageSearcherPlugin(MaiBotPlugin):
                     readings.append(item)
             known.update(slot.get("known") or set())
             info = slot.get("info") or {}
-            for key in ("watermark", "watermark_text"):
-                if info.get(key) and not str(vision_info.get(key) or "").strip():
-                    vision_info[key] = info[key]
+            slot_readings = slot.get("readings") or []
+            # 候选图上的水印只有「核到她自己发过这张图」时才算这张图的水印：
+            # 否则那只是那条候选的水印——常常是平台自己压的「@小红书」「抖音号」，
+            # 顶上来就会拿去各平台搜人（c1d6 把「小红书」当昵称，微博上搜到
+            # 1194 万粉的官方号写进了首屏）。
+            from_candidate = any(
+                "候选" in str(item.get("source") or "") for item in slot_readings
+            )
+            landed = any(item.get("post") for item in slot_readings)
+            if not from_candidate or landed:
+                for key in ("watermark", "watermark_text"):
+                    if info.get(key) and not str(vision_info.get(key) or "").strip():
+                        vision_info[key] = info[key]
             vision_info["watermark_readings"] = readings
             if readings:
                 self._apply_watermark_primary(vision_info, readings)
@@ -6656,6 +6898,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         mine = dhash(upload)
         if mine is None:
             return None
+        upload_ratio = aspect_ratio(upload)
         threshold = self.config.plugin.hash_threshold
         best: dict[str, Any] | None = None
         deadline = time.monotonic() + self._MEDIA_SCAN_BUDGET
@@ -6669,10 +6912,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 raw = await self._download(link)
             if not raw:
                 return None
-            other = dhash(raw)
-            if other is None:
-                return None
-            return hamming(mine, other)
+            # 带裁剪比对：这个号自己发的若是原样宽版、用户手上是被裁过的一截，
+            # 只比原样会差到 30 上下，翻到了也认不出来（s-20261130-1235-4309）。
+            measured = measure(raw, mine, upload_ratio)
+            return None if measured is None else measured[0]
 
         pool = posts[: self._MEDIA_SCAN_POSTS]
         for start in range(0, len(pool), self._MEDIA_SCAN_BATCH):
@@ -6760,6 +7003,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         mine = dhash(upload) if upload else None
         if mine is None or not handle:
             return None
+        upload_ratio = aspect_ratio(upload)
         query = f"from:{handle} filter:images"
         state: dict[str, Any] = {}
         hits: list[fxtwitter.SearchHit] = []
@@ -6783,10 +7027,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 raw = await self._download(link)
                 if not raw:
                     continue
-                other = dhash(raw)
-                if other is None:
+                measured = measure(raw, mine, upload_ratio)
+                if measured is None:
                     continue
-                distance = hamming(mine, other)
+                distance = measured[0]
                 if distance <= threshold and (best is None or distance < best["distance"]):
                     best = {"url": hit.url, "distance": distance, "created_at": hit.created_at}
         self._vlog(
@@ -7888,6 +8132,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             "、".join(str(item.get("url") or "") for item in links),
         )
         mine = dhash(upload)
+        upload_ratio = aspect_ratio(upload)
         threshold = self.config.plugin.hash_threshold
         clue: dict[str, Any] | None = None
         for link in links:
@@ -7908,10 +8153,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
                     raw = await self._download(image)
                     if not raw:
                         continue
-                    other = dhash(raw)
-                    if other is None:
+                    measured = measure(raw, mine, upload_ratio)
+                    if measured is None:
                         continue
-                    gap = hamming(mine, other)
+                    gap = measured[0]
                     if distance is None or gap < distance:
                         distance = gap
                     if gap <= threshold:
@@ -8174,6 +8419,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
 
     def _name_source_page(self, item: Candidate) -> bool:
         """这条候选配不配贡献「图里的人叫什么」。"""
+        # 网店商品页的标题是商品名，不是人名：d268 那单从 yami.com 的
+        # 「Love Apron Butterfly Buttless Maid Costume Erotic Lingerie」里抽出
+        # 「Lingerie」当作者，X 上那个 1.5 万粉的号纯属同名，顺着它查了半天。
+        if is_shop_site(item.url or "", item.platform or ""):
+            return False
         if item.distance is None:
             # 量不出距离的只有视觉挑中过的才算：SauceNAO 那些「相似度 44%」的
             # 插画页跟这张图没关系，19ab 就从那儿抽出过 deviantart 的 girlmachine。
@@ -8327,6 +8577,19 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 names.append(item)
         return names
 
+    @staticmethod
+    def _watermark_name_set(vision: dict[str, Any] | None) -> set[str]:
+        """图上水印读出来的那几种写法，用来给线索标来源。
+
+        去不去 @、有没有把 handle 单独存一份，各处不一样，这里统一折成小写。
+        """
+        names: set[str] = set()
+        for key in ("watermark", "watermark_text", "watermark_name", "watermark_handle"):
+            value = str((vision or {}).get(key) or "").strip().lstrip("@＠").strip()
+            if value:
+                names.add(value.lower())
+        return names
+
     def _with_watermark_names(
         self, names: list[str], vision: dict[str, Any] | None
     ) -> list[str]:
@@ -8355,6 +8618,14 @@ class ImageSearcherPlugin(MaiBotPlugin):
             if not extra or len(extra) < 2 or extra.lower() in seen:
                 continue
             if handles.is_board_name(extra) or handles.is_stop_word(extra):
+                continue
+            # 平台名不是人名：抖音、小红书会把品牌压在图上（c1d6 的「@小红书」），
+            # 拿去各平台搜名字只会搜回平台官方号。
+            if handles.is_platform_name(extra):
+                continue
+            # 站名不是人名：水印「MasterFap.net」拿去各平台搜名字，搜回来的是
+            # Patreon、TikTok 上一堆不相干的号（s-20261130-1235-4309）。
+            if looks_like_domain(extra):
                 continue
             result.insert(0, extra)
             seen.add(extra.lower())
@@ -8624,7 +8895,13 @@ class ImageSearcherPlugin(MaiBotPlugin):
         seal = str(vision_info.get("watermark") or "").strip()
         seal_text = str(vision_info.get("watermark_text") or "").strip()
         grok_seal = str(grok_info.get("watermark") or "").strip()
-        seal_texts = [text for text in (seal, seal_text, grok_seal) if text]
+        # 平台名不进微博：候选图上压着「@小红书」时，这条会一路搜到小红书官方号
+        # （1194 万粉，粉量门槛形同虚设），首屏就多一条毫无关系的「线索」。
+        seal_texts = [
+            text
+            for text in (seal, seal_text, grok_seal)
+            if text and not handles.is_platform_name(text)
+        ]
         title_texts = [
             self._name_text(item) for item in ordered[:8] if self._name_text(item)
         ]
@@ -8685,7 +8962,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
         # 站点名不是人名：水印写着 `PixiBB.COM`、`MissKON.com` 时，上面那道兜底会
         # 把站名当昵称递进来，拿去微博搜纯属白跑（19ab 那单就搜了一次「PixiBB」）。
         site_urls = [str(item.url or "") for item in ordered[:8]]
-        names = [name for name in names if not is_site_name(name, site_urls)]
+        names = [
+            name
+            for name in names
+            if not is_site_name(name, site_urls) and not handles.is_platform_name(name)
+        ]
         if not uids and not names:
             return None
 
@@ -9721,6 +10002,23 @@ class ImageSearcherPlugin(MaiBotPlugin):
     # 那种写法本来就该由「X 显示名对得上」那条线去认。
     _NAME_HUNT_MIN_ASCII = 4
 
+    @staticmethod
+    def _hunt_name_text(name: str) -> str:
+        """把水印串洗成能搜的名字。
+
+        水印常写成「fairy@poppochan」：@ 前面是系列名或画师名，后面那截才是账号。
+        整串拿去网页检索，回来的全是 Instagram 的 popular 聚合页（11-28 的 ff8a
+        实测），X 和 B 站也一个都对不上。所以统一取 @ 后面那截；后半截带点的多半
+        是邮箱或域名，直接放弃这个名字。
+        """
+        text = str(name or "").strip()
+        if "@" not in text:
+            return text
+        tail = text.rsplit("@", 1)[-1].strip()
+        if not tail or "." in tail:
+            return ""
+        return tail
+
     @classmethod
     def _searchable_name(cls, name: str, urls: list[str] | None = None) -> bool:
         """这个名字值不值得花一次网页检索额度。"""
@@ -9785,6 +10083,19 @@ class ImageSearcherPlugin(MaiBotPlugin):
             return ""
         return str(info.get("author") or "").strip().lower()
 
+    @staticmethod
+    def _name_profile_close(name: str, row: dict[str, Any]) -> bool:
+        """这条检索结果的名字，跟要搜的那个名字像不像。
+
+        网页检索会把近似的字串一起带回来：搜「yuyuioioih」回来的是 @yugioh。
+        名字不像的连线索都不算，不写进结果。
+        """
+        for key in ("name", "handle"):
+            value = str(row.get(key) or "").strip()
+            if value and handles.name_close(name, value):
+                return True
+        return False
+
     async def _hunt_name_profiles(
         self,
         names: list[str],
@@ -9792,6 +10103,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         target_hash: int | None = None,
         source: str = "",
         skip_weibo: set[str] | None = None,
+        watermark_names: set[str] | None = None,
     ) -> dict[str, Any] | None:
         """标题里的名字 → 各平台主页；X 与微博的再翻本人带图帖比指纹。
 
@@ -9809,7 +10121,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             return None
         wanted: list[str] = []
         for name in names:
-            text = str(name or "").strip()
+            text = self._hunt_name_text(name)
             if not text or text in wanted:
                 continue
             if not self._searchable_name(text):
@@ -9840,6 +10152,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
             except Exception as error:  # noqa: BLE001 - 查不到不影响已有结论
                 self._vlog("按名字找号：%s 检索失败（%s）", name, str(error)[:80])
                 continue
+            # 检索是模糊的：拿「yuyuioioih」能搜回 @yugioh，名字差着十万八千里
+            # （1f93 就把 YouTube／X 的 @yugioh 当成「按名字找到的主页」写进首屏）。
+            # 只留名字真的像的那些，剩下的连线索都不算。
+            rows = [row for row in rows or [] if self._name_profile_close(name, row)]
             if not used and rows:
                 used = name
             copies: dict[tuple[str, str], dict[str, Any]] = {}
@@ -10024,6 +10340,12 @@ class ImageSearcherPlugin(MaiBotPlugin):
                     "profiles": profiles,
                     "source": source,
                 }
+        if used and str(used).strip().lower() in {
+            str(item or "").strip().lower() for item in (watermark_names or set())
+        }:
+            # 这条线索是拿图上水印去搜的：文案得跟着说「水印」，别一律写成
+            # 「从标题里读出来的」（1f93 的水印号就被写成了标题里的名字）。
+            source = "水印"
         if not profiles:
             self._vlog("按名字找号：%s 都没搜到主页", "、".join(wanted[:limit]))
         return {
@@ -10413,10 +10735,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
         if not raw:
             self._vlog("pixiv.re 取不到 %s 的图，只能留作品信息", illust_id)
             return None
-        found_hash = dhash(raw)
-        if found_hash is None:
+        # 作品原图 vs 用户这张：用户手上的常是被裁过的一截，也按裁剪比一次。
+        measured = measure(raw, upload_hash, aspect_ratio(upload))
+        if measured is None:
             return None
-        distance = hamming(found_hash, upload_hash)
+        distance = measured[0]
         threshold = int(getattr(self.config.plugin, "hash_threshold", 8) or 8)
         info["image_url"] = used
         info["distance"] = distance
@@ -10765,6 +11088,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 # 从里面抽出了 16 万粉的 @Strike。没量过距离就不算数。
                 and (item.status == "vision" or item.distance is not None)
                 and not handles.is_blocked_source(item.source)
+                # 网店商品页的标题是商品名：d268 就从 yami.com 那串
+                # 「…Erotic Lingerie」里抽出了 @Lingerie（1.5 万粉，纯同名）。
+                and not is_shop_site(item.url or "", item.platform or "")
             ),
             key=self._x_hunt_priority,
         )
@@ -10912,6 +11238,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 if (item.title or item.name)
                 and item.status != "mismatch"
                 and not handles.is_blocked_source(item.source)
+                # 商品名不是人名：d268 从 yami.com 的标题里抽出「Butterfly」，
+                # 顺着它在 leakgallery 找到个无关的 OnlyFans 主页。
+                and not is_shop_site(item.url or "", item.platform or "")
             ),
             key=self._x_hunt_priority,
         )
@@ -11504,15 +11833,8 @@ class ImageSearcherPlugin(MaiBotPlugin):
 
     @Tool(
         "image_search",
-        brief_description="用户发来图片、想查这张图的原始出处或作者社交账号时使用。",
-        detailed_description=(
-            "对聊天里的某张图片做以图搜图，反查原始出处与账号。"
-            "上下文里每条消息都带 <message msg_id=\"...\">，想搜哪张图就把那条消息的 msg_id 传进来，"
-            "几小时前的图也能取；不传时依次取「用户引用的图」和「当前会话最近 3 分钟内收到的图」。"
-            "搜索通常要 1 分钟上下（开了深度检索更久），因此本工具立即返回 task_id，不等待结果。"
-            "返回后请告诉用户「正在搜索，约 1 分钟」，稍后再调用 search_status 取结果。"
-            "本工具只返回文字摘要，不会发图片。"
-        ),
+        brief_description=IMAGE_SEARCH_BRIEF,
+        detailed_description=IMAGE_SEARCH_DETAILED,
         parameters=[
             ToolParameterInfo(
                 name="msg_id",

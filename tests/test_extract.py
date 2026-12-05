@@ -666,3 +666,23 @@ class SplitRepostTitleTest(unittest.TestCase):
             extract.split_repost_title("Nahida – Genshin Impact"),
             ("Nahida – Genshin Impact", ""),
         )
+
+
+class CleanUrlTest(unittest.TestCase):
+    """X 的看图页尾巴要去掉：5aac 的结论原来长成 ``…/status/<id>/photo/2``。"""
+
+    def test_photo_tail_is_stripped(self) -> None:
+        self.assertEqual(
+            extract.clean_url("https://x.com/ApriletteB99660/status/2124807087880589769/photo/2"),
+            "https://x.com/ApriletteB99660/status/2124807087880589769",
+        )
+
+    def test_query_tail_is_stripped(self) -> None:
+        self.assertEqual(
+            extract.clean_url("https://x.com/ios17040102026/status/2105708541210407296?lang=da"),
+            "https://x.com/ios17040102026/status/2105708541210407296",
+        )
+
+    def test_other_sites_keep_their_query(self) -> None:
+        url = "https://www.pixiv.net/member_illust.php?mode=medium&illust_id=29155096"
+        self.assertEqual(extract.clean_url(url), url)

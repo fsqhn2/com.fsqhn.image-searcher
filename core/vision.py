@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from .extract import is_repost_page, is_social_platform
+from .extract import is_repost_page, is_social_platform, looks_like_domain
 
 GRID_COLS = 4
 CELL_SIZE = 320
@@ -787,6 +787,38 @@ _WATERMARK_PLATFORMS = frozenset(
     }
 )
 
+# 常见域名后缀。水印里单独出现一个「.net」「.com」时，它多半是被读碎的站名
+# （``MasterFap.net`` 右半截），不能当账号去拼 ``x.com/Net``。
+_WATERMARK_SUFFIXES = frozenset(
+    {
+        "net",
+        "com",
+        "org",
+        "cc",
+        "tv",
+        "me",
+        "co",
+        "io",
+        "cn",
+        "jp",
+        "us",
+        "uk",
+        "info",
+        "xyz",
+        "top",
+        "site",
+        "app",
+        "link",
+        "club",
+        "vip",
+        "shop",
+        "art",
+        "pro",
+        "live",
+        "online",
+    }
+)
+
 
 def watermark_of(text: str) -> str:
     """取模型从 TARGET 格抄下来的水印原文。读不清或没读，一律返回空串。
@@ -860,6 +892,9 @@ def handles_from_watermark(text: str, limit: int = 3) -> list[str]:
         low = name.lower()
         if len(name) < 3 or name.isdigit() or low in _WATERMARK_PLATFORMS:
             return
+        # 只剩一个后缀的（``.net``）是被读碎的站名尾，不是账号。
+        if low in _WATERMARK_SUFFIXES:
+            return
         # 只留 X 号能用的写法。带斜杠、点号、连字符的那截一定是从别的东西上切下来的
         # （``t.me/xxx`` → ``me/xxx``、``id.NothingLose`` → ``id``），拿去拼
         # ``x.com/<这串>`` 只会得到打不开的地址。
@@ -876,8 +911,10 @@ def handles_from_watermark(text: str, limit: int = 3) -> list[str]:
     for match in _WATERMARK_HANDLE.finditer(value):
         add(match.group(1))
     # 点号分隔的写法（@id.NothingLose）拆开再试一次尾巴，x 的 handle 不能带点。
+    # 但域名不走这条路：``MasterFap.net`` 拆出的 ``Net`` 会一路拼成 ``x.com/Net``，
+    # 再拿去微博搜人，全是别人的号（s-20261130-1235-4309）。
     for chunk in re.split(r"[@\s]+", value):
-        if "." in chunk:
+        if "." in chunk and not looks_like_domain(chunk):
             add(chunk.rsplit(".", 1)[-1])
     bare = value.strip().strip("@").strip()
     if _WATERMARK_BARE.fullmatch(bare):

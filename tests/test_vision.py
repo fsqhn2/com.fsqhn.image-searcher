@@ -224,6 +224,18 @@ class WatermarkTest(unittest.TestCase):
         self.assertIn("NothingLose", found)
         self.assertGreaterEqual(len(found), 2)
 
+    def test_site_domain_in_watermark_is_not_split_into_a_handle(self):
+        """``MasterFap.net`` 是搬运站的站名，不能拆出 ``Net`` 去当账号。
+
+        s-20261130-1235-4309：读出「MasterFap.net」→ 拆成 ``Net`` →
+        拼出 ``x.com/Net`` → 又搜到微博 20.5 万粉的「Net陈欣博」，后面
+        Patreon、TikTok 两条线索全是从这串站名长出来的。
+        """
+        self.assertEqual(vision.handles_from_watermark("MasterFap.net"), [])
+        self.assertEqual(vision.handles_from_watermark("25 05 20 17:31 .net"), [])
+        # 点号分隔的 id 写法照旧要拆：后半截不是后缀。
+        self.assertEqual(vision.handle_from_watermark("@id.NothingLose"), "NothingLose")
+
     def test_watermark_url_is_not_split_into_junk(self):
         """水印写着主页地址时只认 x/twitter；``t.me/xxx`` 不能拆出 ``me/xxx``。
 

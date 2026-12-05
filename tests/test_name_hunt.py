@@ -1619,5 +1619,26 @@ class NameSourceDistanceTest(unittest.TestCase):
         self.assertEqual(plugin._title_name_candidates([page]), ["摇摇乐yoyo"])
 
 
+class HuntNameTextTest(unittest.TestCase):
+    """水印串洗成能搜的名字：`fairy@poppochan` 只查 `poppochan`。
+
+    11-28 的 ff8a 那单整串拿去网页检索，回来的全是 Instagram 的 popular 聚合页，
+    X 和 B 站一个都对不上；真正有用的后半截反而没单独查过。
+    """
+
+    def test_keeps_at_sign_tail(self) -> None:
+        module, _plugin_obj, _config = _plugin()
+        clean = module.ImageSearcherPlugin._hunt_name_text
+        self.assertEqual(clean("fairy@poppochan"), "poppochan")
+        self.assertEqual(clean("@poppochan"), "poppochan")
+        self.assertEqual(clean("  小拿铁ouo  "), "小拿铁ouo")
+
+    def test_drops_email_like_strings(self) -> None:
+        module, _plugin_obj, _config = _plugin()
+        clean = module.ImageSearcherPlugin._hunt_name_text
+        self.assertEqual(clean("someone@qq.com"), "")
+        self.assertEqual(clean("name@"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

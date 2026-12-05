@@ -42,6 +42,27 @@ class GallerySiteTest(unittest.TestCase):
         self.assertTrue(gallery.is_gallery_site("https://www.costuan.com/14090.html"))
         self.assertTrue(gallery.is_repost_site("https://www.costuan.com/14090.html"))
 
+    def test_index_sites(self):
+        """537d：SauceNAO 落在 gelbooru 的 post 上，那页有图但没作者。"""
+        self.assertTrue(
+            gallery.is_index_site(
+                "https://gelbooru.com/index.php?page=post&s=view&id=7452888", "gelbooru.com"
+            )
+        )
+        self.assertTrue(gallery.is_index_site("https://danbooru.donmai.us/posts/123"))
+        self.assertTrue(gallery.is_index_site("https://safebooru.donmai.us/posts/1"))
+        self.assertTrue(gallery.is_index_site("https://yande.re/post/show/1"))
+        self.assertTrue(gallery.is_index_site("https://konachan.net/post/show/1"))
+        self.assertTrue(gallery.is_index_site("https://chan.sankakucomplex.com/post/show/1"))
+        # 索引站跟搬运站不是一档：文案要说「索引页没标来源」，别说成「转载」。
+        self.assertFalse(gallery.is_repost_site("https://gelbooru.com/index.php?id=1"))
+        self.assertFalse(gallery.is_gallery_site("https://gelbooru.com/index.php?id=1"))
+        # 作者自己的主页和帖子页不能误伤。
+        self.assertFalse(gallery.is_index_site("https://www.pixiv.net/artworks/1"))
+        self.assertFalse(gallery.is_index_site("https://x.com/someone/status/1"))
+        self.assertFalse(gallery.is_index_site(""))
+        self.assertFalse(gallery.is_index_site("https://gelbooru.example.com/post/1"))
+
     def test_shop_pages(self):
         """838e：可莉背包的图，引擎回的全是同款商品页，参考区不该摆这些。"""
         self.assertTrue(
@@ -57,6 +78,20 @@ class GallerySiteTest(unittest.TestCase):
         self.assertFalse(gallery.is_shop_site("https://cosplay.pixibb.com/products/x"))
         self.assertFalse(gallery.is_shop_site("https://www.pixiv.net/artworks/1"))
         self.assertFalse(gallery.is_shop_site(""))
+
+    def test_shop_pages_across_country_domains(self):
+        """d268：同一家店换个国家站就是另一个域名，只认 .com 会整单漏掉。"""
+        for url in (
+            "https://www.yami.com/us/en/p/love-apron-butterfly-buttless-maid-costume/3031123911",
+            "https://www.aliexpress.ru/item/1005006.html",
+            "https://www.amazon.co.jp/-/en/TINMAKU-Cosplay-Costume",
+            "https://m.made-in-china.com/product/Erotic-Underwear",
+            "https://www.ozon.ru/product/kostyum-dlya-rolevyh-igr-1807479",
+            "https://www.alibaba.com/product-detail/Custom-lingerie-women",
+        ):
+            self.assertTrue(gallery.is_shop_site(url), url)
+        # 以品牌名开头但不是一个域名段的不算：百合会的 yamibo 不是亚米。
+        self.assertFalse(gallery.is_shop_site("https://www.yamibo.com/thread-1"))
 
     def test_normal_sites_are_not_galleries(self):
         self.assertFalse(gallery.is_gallery_site("https://x.com/someone/status/1"))

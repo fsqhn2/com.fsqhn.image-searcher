@@ -99,6 +99,36 @@ CONTENT_HOSTS = (
     "clickme.net",
 )
 
+# 插画索引站：gelbooru／danbooru 这类 booru。它们把网上（尤其 pixiv）的画搬过来
+# 存一份，页面里有图、有标签，但**没有作者主页**——作者字段要么是空的，要么只是
+# 一个站内画师页。537d 那单 SauceNAO 85.6% 落在 gelbooru post 7452888，原始返回
+# 里连 `source` 都没有，首屏只剩「平台／相似度／链接」三行，读起来像找到了，点进去
+# 是个没署名的转载页。命中这类的正确说法是「索引站上有同图，站点没标来源」。
+# 注意 yande.re／konachan 的 `danbooru.donmai.us` 与 `safebooru.donmai.us` 是同一
+# 个家族，用子域匹配统一挡。
+INDEX_HOSTS = (
+    "gelbooru.com",
+    "danbooru.donmai.us",
+    "donmai.us",
+    "safebooru.org",
+    "safebooru.donmai.us",
+    "booru.org",
+    "yande.re",
+    "konachan.com",
+    "konachan.net",
+    "e-hentai.org",
+    "exhentai.org",
+    "rule34.xxx",
+    "tbib.org",
+    "realbooru.com",
+    "hypnohub.net",
+    "aibooru.online",
+    "zerochan.net",
+    "anime-pictures.net",
+    "sankakucomplex.com",
+    "chan.sankakucomplex.com",
+)
+
 # 电商／商品页：这些页面卖的是同款，不是作者发的图。838e 那单的原图是一只
 # 可莉背包，引擎回来的全是同款商品页（dokidokicos／gcosplay／miccostumes／
 # genshinfans／ezcosplay，距离 24~28），参考区摆出来像淘宝搜索结果。
@@ -118,6 +148,37 @@ SHOP_HOSTS = (
     "shopee.com",
     "amazon.com",
 )
+# 上面那份是逐个域名列的，同一家店换个国家站就是另一个域名，永远漏一个：
+# d268 的结论落在 yami.com 上，候选里还有 ozon.ru、aliexpress.ru、amazon.co.jp、
+# m.made-in-china.com，一个都没认出来，网店照样当了出处。这里按「域名第一段
+# 是不是这个品牌」补一道，跟 vision 那份电商词表照同一批品牌。
+_SHOP_BRANDS = frozenset(
+    {
+        "aliexpress",
+        "alibaba",
+        "taobao",
+        "tmall",
+        "pinduoduo",
+        "amazon",
+        "ebay",
+        "etsy",
+        "shein",
+        "temu",
+        "rakuten",
+        "mercari",
+        "shopee",
+        "lazada",
+        "ozon",
+        "wildberries",
+        "dhgate",
+        "banggood",
+        "walmart",
+        "yami",
+        "made-in-china",
+        "1688",
+    }
+)
+_SHOP_SUBDOMAIN = frozenset({"www", "m", "mobile", "wap", "item", "detail"})
 # 电商模板的商品页路径（`/products/...`、`/goods/...`）；只在域名本身也像商店时
 # 才认，免得把图集站的 `/product/` 之类误挡。
 _SHOP_PATH = re.compile(r"/(?:products?|goods|item)/", re.I)
@@ -329,11 +390,30 @@ def is_content_site(url: str = "", platform: str = "") -> bool:
     return _hits(url, platform, CONTENT_HOSTS)
 
 
+def is_index_site(url: str = "", platform: str = "") -> bool:
+    """这个落点是不是 booru 索引站（页里有图，站点自己不标来源）。"""
+    return _hits(url, platform, INDEX_HOSTS)
+
+
+def _shop_brand_name(value: str) -> str:
+    """域名第一段（跳过 www/m 这类前缀）是不是某个电商品牌；不是就返回空串。"""
+    labels = [part for part in str(value or "").split(".") if part]
+    while labels and labels[0] in _SHOP_SUBDOMAIN:
+        labels = labels[1:]
+    if labels and labels[0] in _SHOP_BRANDS:
+        return labels[0]
+    return ""
+
+
 def is_shop_site(url: str = "", platform: str = "") -> bool:
     """这条候选是不是电商／商品页（同款商品，不是作者发的图）。"""
     raw = str(url or "").strip()
     names = [item for item in (host_of(raw), str(platform or "").strip().lower()) if item]
     if _hits(raw, platform, SHOP_HOSTS):
+        return True
+    # 品牌名当第一段：yami.com、www.amazon.co.jp、m.made-in-china.com 都算，
+    # 但 yamibo.com 这种「以它开头」的不算。
+    if any(_shop_brand_name(item) for item in names):
         return True
     # 模板路径只在域名也像商店时才认：`/products/` 是电商模板，但单看路径会误伤。
     if raw and _SHOP_PATH.search(raw) and any(_SHOP_HOSTWORD.search(item) for item in names):

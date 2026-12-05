@@ -30,7 +30,7 @@ from typing import Any
 import requests
 
 from . import searchpage
-from .httpclient import make_session
+from .httpclient import ProxySpec, make_session, proxy_routes
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -99,7 +99,7 @@ def sign_query(params: dict[str, Any], img_key: str, sub_key: str, now: float | 
     return urllib.parse.urlencode(sorted(signed.items()))
 
 
-def _session(proxy: str = "") -> requests.Session:
+def _session(proxy: ProxySpec = "") -> requests.Session:
     session = make_session(proxy)
     session.headers.update(
         {
@@ -171,7 +171,7 @@ def _wbi_keys(session: requests.Session, timeout: float) -> tuple[str, str]:
 
 
 def _search_once(
-    keyword: str, search_type: str, proxy: str, timeout: float
+    keyword: str, search_type: str, proxy: ProxySpec, timeout: float
 ) -> dict[str, Any]:
     session = _session(proxy)
     try:
@@ -188,19 +188,25 @@ def _search_once(
 
 
 def search(
-    keyword: str, search_type: str = "video", proxy: str = "", timeout: float = 8.0
+    keyword: str, search_type: str = "video", proxy: ProxySpec = "", timeout: float = 8.0
 ) -> dict[str, Any]:
     """跑一次 B 站检索。
 
     先直连，风控或连不上时换成 ``config.toml`` 里配的代理再试一次（B 站对陌生
     IP 会直接 -412，服务器那边直连未必通）。正常返回（哪怕 0 条）不重试。
+
+    ``proxy`` 收的是插件里那份「线路列表」（主代理 + 备代理），不只是单个地址：
+    以前这里按字符串处理，传进来是 list 时 ``.strip()`` 直接抛
+    ``'list' object has no attribute 'strip'``，整条 B 站反查链被 except 吞成
+    「没对上指纹」——日志上看是没找到，实际是一次都没跑成（11-29 那批 10 单全中）。
     """
     text = searchpage.clean_keyword(keyword)
     if not text:
         raise BilibiliError("关键词为空")
     if search_type not in SEARCH_TYPES:
         raise BilibiliError(f"不支持的检索类型：{search_type}")
-    routes = [""] if not (proxy or "").strip() else ["", str(proxy).strip()]
+    configured = [route for route in proxy_routes(proxy) if route]
+    routes = [""] + configured if configured else [""]
     last = BilibiliError("没跑成")
     for route in routes:
         try:
@@ -217,7 +223,7 @@ def search(
 
 def resolve_accounts(
     keyword: str,
-    proxy: str = "",
+    proxy: ProxySpec = "",
     timeout: float = 8.0,
     account_limit: int = 3,
     images_per_account: int = 4,
