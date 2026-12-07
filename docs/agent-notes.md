@@ -388,6 +388,8 @@ SSRF 防护在 `core/httpclient.is_public_url()`：非公网 http(s) 一律拒�
 
 117. **X 标题里的连接词跟着界面语言变（`على X`），不能只认 `on X`；名字尾巴的省略号要剪掉**：12-06 01:16 那单 `s-20261206-0116-0161071ddd14`（panpiano 的会员限定图）结论本身是对的——`@panpianoatelier` 距离 0、付费页还查到了这一期「ノエル 展示 Noel Show」，但首屏「👤 名字」摆的是整条标题「panpiano على X: "新しいメンバー限定動画！ #ノエラート ...」：X 的手机端按系统语言显示，这条在阿拉伯语界面下用的是 `على` 而不是 `on`，`X_ON_TITLE_RE` 匹配不上就退回整条标题，`Candidate.finalize()` 把它当名字用。改在 `core/extract.py`：① 连接词收成 `_X_ON_CONNECTORS`（`on|auf|sur|en|su|em|na|di|على|في|علی`），`X_ON_TITLE_RE` 与 `X_ON_TAIL_RE` 都按这张表拼，lookbehind 照旧挡住 `Nikon X` 这类名字；② 新增 `_TRAILING_ELLIPSIS_RE`，`x_title_name()` 三个分支（正文式、无正文式、兜底）都剪掉尾巴上的 `…`／`...`。**三条边界**：① 连接词必须紧跟 `X`／`Twitter` 才认，名字里的 `on`（`Nikon X`）照旧不切；② 省略号只在名字末尾剪，正文里的省略号不动；③ 判定链其它环节一个没动——这单的账（距离 0、付费页命中）都是对的，只是名字那行脏。本地 1277 项测试全过（新增 2 项）。重放这条标题：`extract_identity()` 现在给「panpiano」+ `@panpianoatelier`。
 
+118. **改 `_manifest.json` 也会触发 file_watcher 重启整个 Runner，不只是 `.py`**：12-07 12:36 发 0.9.25 时把服务器上的 `_manifest.json` 从 0.9.24 换成 0.9.25，scp 落盘几秒后 `logs/` 里就新开了 `app_20261207_123641.log.jsonl`，25 个插件重载，`plugin.shutdown` 超时那句照旧出现（老现象）。之前「file_watcher 只认 `.py`」的结论是从「上传 `.md`／`docs/` 不触发」推出来的，对 json 不成立。**三条边界**：① `.md`／`docs/` 确实不触发（12-02 实测过，可以随时同步）；② 重载会把正在跑的搜图任务掐断，所以升版本号也要挑没有任务在跑的时候；③ 重载本身不影响正确性，落地后回读日志确认「已加载 N 个」与「麦麦寻人已加载」各出现一次、本插件无 traceback 即可。判断方法是看 `logs/` 下有没有新时间戳的 `app_*.log.jsonl`。
+
 ## 测试
 
 ```bash
