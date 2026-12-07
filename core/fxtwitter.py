@@ -287,6 +287,7 @@ class Profile:
     user_id: str = ""
     handle: str = ""
     name: str = ""
+    description: str = ""
     confirmed: bool = False
 
 
@@ -306,6 +307,9 @@ def parse_profile_info(payload: dict | None) -> Profile:
             user_id=str(user.get("id") or ""),
             handle=str(user.get("screen_name") or ""),
             name=str(user.get("name") or ""),
+            # 简介要留着：判断这个号是自己拍还是集图/约拍号，靠的就是名字加简介
+            # 这两句（769a 的「私信约拍，最近坐标」）。
+            description=str(user.get("description") or ""),
         )
     user_id = str(payload.get("id") or "")
     code = payload.get("code")

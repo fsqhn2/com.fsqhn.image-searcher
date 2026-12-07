@@ -9,9 +9,11 @@ core 的 504 项测试一个都不碰 plugin.py，全过了，可插件在服务
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import logging
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -27,6 +29,18 @@ def import_plugin():
         package.__path__ = [str(ROOT)]
         sys.modules["isplug"] = package
     return importlib.import_module("isplug.plugin")
+
+
+def store_with(tasks: dict):
+    """造一个装着这些任务的 TaskStore（不落盘，只当内存表用）。"""
+    import tempfile
+
+    from core.tasks import TaskStore
+
+    store = TaskStore(tempfile.mkdtemp(prefix="isplug-"), ttl_seconds=86400)
+    for task in tasks.values() if isinstance(tasks, dict) else tasks:
+        store._tasks[task.task_id] = task
+    return store
 
 
 class PluginImportTest(unittest.TestCase):
@@ -854,7 +868,7 @@ class PlainResendCommandTest(unittest.TestCase):
         module = import_plugin()
         plugin = object.__new__(module.ImageSearcherPlugin)
         plugin._self_id = ""
-        plugin._tasks = tasks_map
+        plugin._tasks = store_with(tasks_map)
         calls: list[tuple[str, str]] = []
 
         class Sender:
@@ -942,6 +956,34 @@ class PlainResendCommandTest(unittest.TestCase):
         ok, _note, _code = self._run(plugin, module, config, "s-gone")
         self.assertTrue(ok)
         self.assertEqual(calls[0][0], "text")
+
+    def test_other_chats_task_is_not_resendable(self) -> None:
+        """别的群、别人的任务编号不能拿来把结果拉到自己的会话里（审核 0.9.24）。"""
+        task = self._task()
+        module, plugin, config, calls = self._plugin({"s-test": task})
+        ok, note, code = self._run(plugin, module, config, "s-test", stream_id="g2", user_id="u2")
+        self.assertTrue(ok)
+        # 跟过期一样回答，别透露这个编号其实存在。
+        self.assertEqual(note, "任务缓存已过期")
+        self.assertEqual(code, 2)
+        self.assertEqual(calls, [("text", "g2")])
+
+    def test_owner_can_pull_their_own_task_from_another_chat(self) -> None:
+        """搜图的那个人换到私聊再拉一次，是他自己的东西。"""
+        task = self._task()
+        module, plugin, config, calls = self._plugin({"s-test": task})
+        ok, _note, code = self._run(plugin, module, config, "s-test", stream_id="dm1", user_id="u1")
+        self.assertTrue(ok)
+        self.assertEqual(code, 2)
+        self.assertEqual(calls, [("hybrid", "dm1")])
+
+    def test_same_chat_any_member_can_resend(self) -> None:
+        """群里搜出来的结果本来就发在群里，同群换个人回「更多」不算越权。"""
+        task = self._task()
+        module, plugin, config, calls = self._plugin({"s-test": task})
+        ok, _note, _code = self._run(plugin, module, config, "s-test", stream_id="g1", user_id="u2")
+        self.assertTrue(ok)
+        self.assertEqual(calls, [("hybrid", "g1")])
 
     def test_command_head_routes_to_plain_resend(self) -> None:
         """「直发」要在取图之前被拦住，不能掉进等待补图。"""
@@ -1613,6 +1655,131 @@ class ReplyTweetDemotionTest(unittest.TestCase):
         )
         self.assertFalse(module.ImageSearcherPlugin._apply_tweet_identity(plugin, item, tweet))
         self.assertEqual(item.status, "match")
+
+
+class ImageByIdScopeTest(unittest.TestCase):
+    """按 msg_id 取图必须落在当前会话里（审核 0.9.24 点的那条）。
+
+    模型在 Tool 里填的 msg_id 是它自己抄的，插件原来先不带 chat_id 查一次全局，
+    等于别人群里的图填个号就能拿过来搜。
+    """
+
+    def _plugin(self, payloads: dict):
+        import types
+
+        module = import_plugin()
+        plugin = object.__new__(module.ImageSearcherPlugin)
+        plugin._image_cache = {}
+        sent: list[tuple[str, str]] = []
+
+        class Message:
+            async def get_by_id(self, message_id, chat_id="", include_binary_data=False):
+                sent.append((message_id, chat_id))
+                if chat_id:
+                    return payloads.get(f"{chat_id}:{message_id}") or {}
+                return payloads.get(f"*:{message_id}") or {}
+
+        plugin._ctx = types.SimpleNamespace(
+            logger=logging.getLogger("test"), message=Message(), send=None
+        )
+        return module, plugin, sent
+
+    def _payload(self, session_id: str, raw: bytes = b"IMG"):
+        return {
+            "session_id": session_id,
+            "message_segments": [{"type": "image", "base64": base64.b64encode(raw).decode()}],
+        }
+
+    def test_scoped_lookup_refuses_another_chat(self) -> None:
+        module, plugin, _sent = self._plugin({"*:123": self._payload("group-2")})
+        with mock.patch.object(module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None):
+            raw, _url = asyncio.run(plugin._image_by_id("123", "group-1", scoped=True))
+        self.assertIsNone(raw)
+
+    def test_scoped_lookup_accepts_own_chat(self) -> None:
+        module, plugin, sent = self._plugin({"*:123": self._payload("group-1")})
+        with mock.patch.object(module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None):
+            raw, _url = asyncio.run(plugin._image_by_id("123", "group-1", scoped=True))
+        self.assertEqual(raw, b"IMG")
+        # 先带 chat_id 查一次，全局那次查回来也会核会话，所以最多两次。
+        self.assertLessEqual(len(sent), 2)
+
+    def test_cache_is_per_chat(self) -> None:
+        """缓存键带上会话：别人会话里缓过的图，这边不许捡。"""
+        module, plugin, _sent = self._plugin({"*:123": self._payload("group-2")})
+        plugin._image_cache = {"group-2:123": (time.time(), b"OTHER")}
+        with mock.patch.object(module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None):
+            raw, _url = asyncio.run(plugin._image_by_id("123", "group-1", scoped=True))
+        self.assertIsNone(raw)
+
+
+class CollectorAccountDemotionTest(unittest.TestCase):
+    """769a：结论落在 X 的「私房写真摄影」这种集图/约拍号上，不能当作者本人。"""
+
+    def _candidate(self, module, name="私房写真摄影"):
+        return module.Candidate(
+            engine="lens",
+            url="https://x.com/FFeadzyEvY4ieiQ/status/2100965479582171460",
+            platform="X (Twitter)",
+            name=name,
+            handle="@FFeadzyEvY4ieiQ",
+            distance=1,
+            status="match",
+            note="指纹一致（距离 1）",
+        )
+
+    def _profile(self, module, name="私房写真摄影", description="五年私房摄影师，私信约拍，最近坐标，青岛"):
+        return module.fxtwitter.Profile(
+            state=module.fxtwitter.PROFILE_OK,
+            user_id="1275590274631294981",
+            handle="FFeadzyEvY4ieiQ",
+            name=name,
+            description=description,
+        )
+
+    def test_collector_account_is_demoted(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module)
+        self.assertTrue(
+            module.ImageSearcherPlugin._demote_collector_account(item, self._profile(module))
+        )
+        self.assertEqual(item.status, "suspect")
+        self.assertEqual(item.downgrade, "collector")
+        self.assertIn("集图号", item.note)
+        self.assertIn("私房写真摄影", item.note)
+
+    def test_personal_account_is_kept(self) -> None:
+        """她自己拍的照片，名字也是自己的：不许降级。"""
+        module = import_plugin()
+        item = self._candidate(module, name="小梅ｻﾝ")
+        profile = self._profile(module, name="小梅ｻﾝ", description="喜欢拍照，偶尔约拍")
+        self.assertFalse(module.ImageSearcherPlugin._demote_collector_account(item, profile))
+        self.assertEqual(item.status, "match")
+
+    def test_photographer_with_a_personal_name_is_kept(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module, name="老王摄影")
+        profile = self._profile(module, name="老王摄影", description="接单中，私信报价")
+        self.assertFalse(module.ImageSearcherPlugin._demote_collector_account(item, profile))
+        self.assertEqual(item.status, "match")
+
+    def test_topic_name_without_booking_bio_is_kept(self) -> None:
+        """名字全题材、简介却只是爱好：这一道不放行，别把真作者误伤。"""
+        module = import_plugin()
+        item = self._candidate(module)
+        profile = self._profile(module, description="喜欢拍照，随便发发")
+        self.assertFalse(module.ImageSearcherPlugin._demote_collector_account(item, profile))
+        self.assertEqual(item.status, "match")
+
+    def test_missing_profile_is_ignored(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module)
+        self.assertFalse(
+            module.ImageSearcherPlugin._demote_collector_account(
+                item, module.fxtwitter.Profile()
+            )
+        )
+        self.assertFalse(module.ImageSearcherPlugin._demote_collector_account(None, None))
 
 
 class IndexSiteDemotionTest(unittest.TestCase):

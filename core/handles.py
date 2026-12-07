@@ -463,6 +463,51 @@ def is_platform_name(text: str = "") -> bool:
     return False
 
 
+# X 上的「集图 / 约拍号」：显示名整串由题材词拼出来（「私房写真摄影」「美图分享」
+# 「福利图集」），一个个人名都没有，帖文是成排的套图、简介写着接约拍。769a 的结论
+# 就挂在 @FFeadzyEvY4ieiQ「私房写真摄影」上：那条帖只有「比心 #私房 #写真 …」一排
+# 话题标签、四张套图，简介「五年私房摄影师，私信约拍，最近坐标，青岛」，同一张图在
+# 收集站（kaizty 的「福利姬鹿初《丢妹01》」）里也是距离 1。指纹对得上不等于人就是
+# 本人，这种号只能算线索。
+_COLLECTOR_WORDS = (
+    "私房", "写真", "摄影", "约拍", "私拍", "美图", "福利", "图集", "套图",
+    "合集", "分享", "搬运", "街拍", "壁纸", "模特", "少女", "美女", "性感",
+    "自拍", "资源", "cosplay", "cos",
+)
+_NAME_PUNCT = re.compile(
+    r"[\s@＠._\-·:：()（）【】\[\]「」『』/／|｜,，、!！?？~～+＋'\"“”‘’…*#]+"
+)
+# 简介里的接单话术：写着这些的号在做生意，发的是商品图而不是自己的作品。
+_BOOKING_HINTS = (
+    "约拍", "私信", "预约", "接单", "门槛", "有偿", "定金", "报价",
+    "收图", "投稿", "私聊", "加v", "客片",
+)
+
+
+def looks_like_collector_name(name: str = "") -> bool:
+    """显示名是不是纯题材词堆出来的集图／约拍号名（不带任何个人名）。
+
+    「私房写真摄影」「美图分享」「福利图集」→ True；「小梅ｻﾝ」「老王摄影」
+    「林关欣」「借来的猫」→ False。必须同时有一条题材词，且把题材词全剥掉之后
+    剩不到两个字，才算「整串都是题材」。真实身份还得靠简介再确认一道。
+    """
+    flat = _NAME_PUNCT.sub("", fold(str(name or "")).strip()).lower()
+    if not flat or not any(word in flat for word in _COLLECTOR_WORDS):
+        return False
+    rest = flat
+    for word in _COLLECTOR_WORDS:
+        rest = rest.replace(word, "")
+    return len(rest) < 2
+
+
+def is_booking_bio(text: str = "") -> bool:
+    """简介是不是写着接单／约拍／报价（这类号发的是商品图）。"""
+    raw = fold(str(text or "")).lower()
+    if not raw:
+        return False
+    return any(hint in raw for hint in _BOOKING_HINTS)
+
+
 def title_handle(text: str) -> tuple[str, str]:
     """标题里明写的 X 账号：返回 ``(账号, 账号前面的名字)``，没写返回 ``("", "")``。
 

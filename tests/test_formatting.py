@@ -1793,6 +1793,39 @@ class ShopPageHitTest(unittest.TestCase):
         self.assertEqual(downgrade_kind(self._shop_best()), "shop")
 
 
+class CollectorAccountHitTest(unittest.TestCase):
+    """769a：结论落在 X 的集图/约拍号上，首屏要说「不是作者本人」。"""
+
+    def _best(self) -> Candidate:
+        best = Candidate(
+            engine="lens",
+            url="https://x.com/FFeadzyEvY4ieiQ/status/2100965479582171460",
+            platform="X (Twitter)",
+            name="私房写真摄影",
+            handle="@FFeadzyEvY4ieiQ",
+            distance=1,
+            status="suspect",
+            downgrade="collector",
+            note=(
+                "X 集图号：这个号（私房写真摄影）发的是套图、简介里接约拍，"
+                "帖子里的图不一定是本人拍的，不能当作者"
+            ),
+        )
+        best.finalize()
+        return best
+
+    def test_collector_hit_is_not_a_conclusion(self) -> None:
+        best = self._best()
+        outcome = SearchOutcome(status="ok", best=best, candidates=[best])
+        text = formatting._best_block(outcome)
+        self.assertIn("未找到可靠出处", text)
+        self.assertIn("命中的是 X 上的集图号，不是作者本人", text)
+        self.assertIn("x.com/FFeadzyEvY4ieiQ", text)
+
+    def test_collector_downgrade_keeps_kind(self) -> None:
+        self.assertEqual(downgrade_kind(self._best()), "collector")
+
+
 class IndexPageHitTest(unittest.TestCase):
     """537d：命中的是 booru 索引站上的一张同图，站点自己不标来源。"""
 

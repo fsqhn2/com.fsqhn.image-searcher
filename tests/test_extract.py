@@ -102,6 +102,28 @@ class ExtractIdentityTest(unittest.TestCase):
         """名字里自带 on 的词不能被切开：``Nikon X: …`` 没有连接词，不算 X 帖标题。"""
         self.assertEqual(extract.x_title_name("Nikon X: 一台相机"), "Nikon X: 一台相机")
 
+    def test_x_post_title_name_with_localized_connector(self) -> None:
+        """连接词跟着 X 的界面语言走：阿拉伯语界面下就是 ``على X``。
+
+        s-20261206-0116-0161071ddd14 那单：@panpianoatelier 的帖子标题整条
+        「panpiano على X: "新しいメンバー限定動画！ #ノエラート ...」被当成名字
+        摆上了首屏，连省略号一起。
+        """
+        self.assertEqual(
+            extract.x_title_name(
+                'panpiano على X: "新しいメンバー限定動画！ #ノエラート ...'
+            ),
+            "panpiano",
+        )
+        self.assertEqual(extract.x_title_name('panpiano sur X: "bonjour"'), "panpiano")
+        self.assertEqual(extract.x_title_name('panpiano auf X: "hallo"'), "panpiano")
+        self.assertEqual(extract.x_title_name("panpiano على X / X"), "panpiano")
+
+    def test_x_post_title_name_drops_trailing_ellipsis(self) -> None:
+        """搜索引擎截断留下的省略号不该挂在名字后面。"""
+        self.assertEqual(extract.x_title_name("夏夏子 …"), "夏夏子")
+        self.assertEqual(extract.x_title_name("夏夏子 ..."), "夏夏子")
+
     def test_x_title_text_strips_quotes(self) -> None:
         """正文单独取：名字那截不进正文，外面那圈引号也不该留给用户。"""
         self.assertEqual(

@@ -993,12 +993,14 @@ def _downgraded_pick_line(outcome: SearchOutcome) -> str:
     pool = [
         item
         for item in outcome.candidates
-        if downgrade_kind(item) in {"repost", "request", "aggregator", "shop", "index"}
+        if downgrade_kind(item)
+        in {"repost", "request", "aggregator", "shop", "index", "collector"}
         and (item.url or "").strip()
     ]
     if (
         best is not None
-        and downgrade_kind(best) in {"repost", "request", "aggregator", "shop", "index"}
+        and downgrade_kind(best)
+        in {"repost", "request", "aggregator", "shop", "index", "collector"}
         and (best.url or "").strip()
     ):
         pick = best
@@ -1533,6 +1535,9 @@ def _best_block_core(outcome: SearchOutcome, *, skip_grok: bool = False, detail:
         # 站点自己不写作者。单写「未找到」会让人以为连链接都没有（537d 那单首屏只
         # 有三行，读起来像找到了），得把这层关系说清楚。
         indexed = any(downgrade_kind(item) == "index" for item in outcome.candidates)
+        # 命中的是 X 上的集图／约拍号：图对得上，但那个号发的是套图、接约拍，
+        # 不能替它认证「作者本人」。
+        collected = any(downgrade_kind(item) == "collector" for item in outcome.candidates)
         lines = [
             "⚠️ 未找到可靠出处：只找到内容号发的同款，证明不了是本人。"
             if aggregated
@@ -1543,9 +1548,13 @@ def _best_block_core(outcome: SearchOutcome, *, skip_grok: bool = False, detail:
                     "⚠️ 未找到可靠出处：命中的是插画索引站上的一张同图，站点没标来源。"
                     if indexed
                     else (
-                        "⚠️ 未找到可靠出处：只找到别的网站的转发，没能找到原始出处。"
-                        if reposted
-                        else "⚠️ 未找到可靠出处"
+                        "⚠️ 未找到可靠出处：命中的是 X 上的集图号，不是作者本人。"
+                        if collected
+                        else (
+                            "⚠️ 未找到可靠出处：只找到别的网站的转发，没能找到原始出处。"
+                            if reposted
+                            else "⚠️ 未找到可靠出处"
+                        )
                     )
                 )
             )

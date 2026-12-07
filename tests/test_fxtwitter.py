@@ -422,6 +422,19 @@ class ProfileStateTest(unittest.TestCase):
         self.assertEqual(profile.user_id, "1325253093705969664")
         self.assertEqual(profile.handle, "wn40536699")
 
+    def test_ok_keeps_description(self) -> None:
+        """简介要留着：判断「集图/约拍号」靠的就是名字加简介这两句（769a）。"""
+        payload = {
+            "code": 200,
+            "user": {
+                "screen_name": "FFeadzyEvY4ieiQ",
+                "name": "私房写真摄影",
+                "description": "五年私房摄影师，私信约拍，最近坐标，青岛",
+            },
+        }
+        profile = fxtwitter.parse_profile_info(payload)
+        self.assertIn("约拍", profile.description)
+
     def test_missing(self) -> None:
         payload = {"code": 404, "message": "User not found", "reason": "not_found"}
         self.assertEqual(fxtwitter.parse_profile(payload), fxtwitter.PROFILE_MISSING)

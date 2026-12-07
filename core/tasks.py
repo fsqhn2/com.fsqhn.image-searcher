@@ -8,8 +8,8 @@
 from __future__ import annotations
 
 import json
+import secrets
 import time
-import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -286,6 +286,29 @@ class TaskStore:
             return None
         return self._tasks.get(task_id)
 
+    def get_for(
+        self, task_id: str, *, stream_id: str = "", user_id: str = ""
+    ) -> SearchTask | None:
+        """按编号取任务，并且只给「本来就该看得见它」的人。
+
+        任务编号是取结果的钥匙，光按编号全局查等于谁拿到编号谁就能把别人的结果
+        拉到自己会话里（审核 0.9.24 时就点了这条）。看得见的只有两种人：
+
+        - **同会话的人**：群里搜出来的结果本来就发在群里，同群任何人回「更多」
+          都不算越权；
+        - **搜图的那个人**：他自己换到私聊或别的群再拉一次，是他的东西。
+
+        其余一律当成「查无此任务」，跟过期一样回答，别透露编号是否存在。
+        """
+        task = self.get(task_id)
+        if task is None:
+            return None
+        if user_id and task.user_id and str(user_id) == str(task.user_id):
+            return task
+        if stream_id and task.stream_id and str(stream_id) == str(task.stream_id):
+            return task
+        return None
+
     def latest_for(self, stream_id: str, user_id: str) -> SearchTask | None:
         self.cleanup()
         task_id = self._latest.get((stream_id, user_id))
@@ -308,8 +331,10 @@ class TaskStore:
     # -- 落盘 -------------------------------------------------------------
 
     def _make_id(self) -> str:
+        # 随机段要够长：任务编号就是取结果的钥匙，只有 4 位十六进制（6.5 万种）
+        # 时，拿到一个编号的人可以挨着试出别人的任务。12 位是 2^48 种。
         stamp = time.strftime("%Y%m%d-%H%M")
-        return f"s-{stamp}-{uuid.uuid4().hex[:4]}"
+        return f"s-{stamp}-{secrets.token_hex(6)}"
 
     def _persist(self) -> None:
         """只保存最近的文字摘要，图片与二进制不落盘。"""

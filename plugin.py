@@ -1987,8 +1987,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
         for mid, _ in ordered[: len(self._image_cache) - keep]:
             self._image_cache.pop(mid, None)
 
-    def _cached_image(self, message_id: str) -> bytes | None:
-        entry = self._image_cache.get(message_id)
+    def _cached_image(self, message_id: str, stream_id: str = "") -> bytes | None:
+        # 缓存键带上会话：同一个 message_id 只可能属于一个会话，但按会话分开存，
+        # 越权取图那条路才不会从缓存里捡到别人的图。
+        entry = self._image_cache.get(f"{stream_id}:{message_id}")
         return entry[1] if entry else None
 
     async def _resolve_image(
@@ -2013,7 +2015,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
 
         message_id = self._message_id(kwargs)
         if message_id:
-            cached = self._cached_image(message_id)
+            cached = self._cached_image(message_id, stream_id)
             if cached:
                 return cached, "", "当前消息", 0
 
@@ -2044,14 +2046,22 @@ class ImageSearcherPlugin(MaiBotPlugin):
 
         return None, url, "", 0
 
-    async def _image_by_id(self, message_id: str, stream_id: str) -> tuple[bytes | None, str]:
+    async def _image_by_id(
+        self, message_id: str, stream_id: str = "", *, scoped: bool = False
+    ) -> tuple[bytes | None, str]:
+        """按消息 ID 取图。
+
+        ``scoped=True`` 只认当前会话里的那条消息：模型/用户在 Tool 里点名的
+        ``msg_id`` 是它们自己填的，不带 chat_id 的那次全局查询会跨会话取图——
+        别人的群聊里有张图，填个号就能拿过来搜（审核 0.9.24 点的就是这条）。
+        指令侧仍按原来的顺序查（``msg_id`` 是宿主给的这条事件，不存在这个风险），
+        但全局查到的那条也要跟当前会话对得上才用。
+        """
         if not message_id:
             return None, ""
-        cached = self._cached_image(message_id)
+        cached = self._cached_image(message_id, stream_id)
         if cached:
             return cached, ""
-        # message_id 全局唯一，先不带 chat_id 查：宿主按 session_id 精确匹配，
-        # 而指令侧拿到的 stream_id 和库里存的 session_id 未必同一种形式，带上反而查不到。
         for chat_id in ("", stream_id):
             try:
                 result = await self.ctx.message.get_by_id(
@@ -2065,11 +2075,20 @@ class ImageSearcherPlugin(MaiBotPlugin):
             payload = unwrap_capability(result, "message")
             if not isinstance(payload, dict):
                 continue
+            # 不带 chat_id 查回来的是全局的那条：这时必须核它自己的会话 ID，
+            # 对不上就不算——这正是越权取图的那条路。
+            owner = _stream_id_of(payload)
+            if stream_id and owner and owner != stream_id:
+                if scoped:
+                    self._vlog(
+                        "按消息 ID 取图被挡：id=%s 属于别的会话，不是 %s", message_id, stream_id
+                    )
+                continue
             raw, url = _first_image(payload)
             if raw is None and url:
                 raw = await self._download(url)
             if raw:
-                self._image_cache[message_id] = (time.time(), raw)
+                self._image_cache[f"{stream_id}:{message_id}"] = (time.time(), raw)
                 self._prune_image_cache()
                 if chat_id:
                     self._vlog("按消息 ID 取图成功（带 chat_id）：id=%s", message_id)
@@ -3189,6 +3208,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
         # 其它平台根本不知道这个名字：cf7d 的水印「咲鱼咔咔」微博认到了主页，可
         # X 那条腿拿的是标题里的「Tsuki_月隐」，同一个人的两条线各查一半。
         name_candidates = self._with_watermark_names(name_candidates, vision_info)
+        # 纯题材词的号名（「私房写真摄影」「美图分享」）不是人名：拿它去各平台搜，
+        # 搜回来的都是同类集图号。769a 的标题就是「私房写真摄影on X: 比心…」。
+        name_candidates = [
+            name for name in name_candidates if not handles.looks_like_collector_name(name)
+        ]
         # 标题作者那条线「查过但没找到」时不要当成「已经搜过」：c077 那单正是
         # X 上按显示名找不到中文名，才需要换各平台再试一次。只有真的认到号
         # （hit / named）才把那个名字从这一轮里排掉，别白花检索额度。
@@ -4350,7 +4374,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             return False, "插件尚未初始化", 0
         keep = formatting.ttl_text(self.config.plugin.task_ttl_minutes)
         if wanted:
-            task = self._tasks.get(wanted)
+            task = self._tasks.get_for(wanted, stream_id=current, user_id=user_id)
             if task is None:
                 await self.ctx.send.text(
                     f"任务 {wanted} 的结果已经清掉了（只保留 {keep}）。重新发图搜一次吧。",
@@ -4380,7 +4404,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             return False, "插件尚未初始化", 0
         keep = formatting.ttl_text(self.config.plugin.task_ttl_minutes)
         if wanted:
-            task = self._tasks.get(wanted)
+            task = self._tasks.get_for(wanted, stream_id=current, user_id=user_id)
             if task is None:
                 await self.ctx.send.text(
                     f"任务 {wanted} 的结果已经清掉了（只保留 {keep}）。重新发图搜一次吧。",
@@ -4429,6 +4453,40 @@ class ImageSearcherPlugin(MaiBotPlugin):
     def _is_x_post(item: Candidate) -> bool:
         """只有具体的帖子页能当原帖；主页、转发/回复列表页不算。"""
         return is_x_platform(item.platform) and is_x_post_page(item.url)
+
+    @staticmethod
+    def _demote_collector_account(
+        item: Candidate | None, profile: fxtwitter.Profile | None
+    ) -> bool:
+        """结论挂在 X 的集图／约拍号上时降成线索，返回是否降了。
+
+        769a：@FFeadzyEvY4ieiQ「私房写真摄影」——显示名整串是题材词、简介写着
+        「私信约拍」、帖文只有一排话题标签、一帖四张套图。这种号能把图对上，却
+        对不上人：图是她拍的、还是她搬的，页面上看不出来。所以只算线索。
+
+        两道门槛都过了才动手：名字全是题材词（「老王摄影」这种带个人名的不算），
+        并且简介写着接单话术（「喜欢摄影」这种纯爱好不算）。
+        """
+        if item is None or item.status != "match":
+            return False
+        handle = str(item.handle or "").strip()
+        if not handle:
+            return False
+        profile = profile or fxtwitter.Profile()
+        if profile.state != fxtwitter.PROFILE_OK:
+            return False
+        name = str(item.name or "").strip() or str(profile.name or "").strip()
+        if not handles.looks_like_collector_name(name):
+            return False
+        if not handles.is_booking_bio(profile.description):
+            return False
+        item.status = "suspect"
+        item.downgrade = "collector"
+        item.note = (
+            f"X 集图号：这个号（{name}）发的是套图、简介里接约拍，"
+            "帖子里的图不一定是本人拍的，不能当作者"
+        )
+        return True
 
     @staticmethod
     def _demote_index_site(item: Candidate | None) -> bool:
@@ -6840,6 +6898,14 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 handle,
                 profile.user_id or "-",
                 profile.confirmed,
+            )
+        # 落在 X 的集图／约拍号上时，指纹对得上也不等于人就是本人：769a 的结论挂在
+        # @FFeadzyEvY4ieiQ「私房写真摄影」上，那条帖只有一排话题标签、四张套图，简介
+        # 写着「私信约拍」，同一张图在收集站里也是距离 1。降成线索，后面的名字／水印
+        # 两条腿才不会被「已经有指纹结论」挡掉。
+        if self._demote_collector_account(best, profile):
+            self._vlog(
+                "X 集图号命中，降级成线索：@%s（%s）", handle, best.name or profile.name
             )
         return best
 
@@ -11869,7 +11935,8 @@ class ImageSearcherPlugin(MaiBotPlugin):
         wanted = "".join(ch for ch in str(msg_id or "") if ch.isdigit())
         if wanted:
             # 模型点名了具体消息：直接按 ID 取，不受 3 分钟窗口限制。
-            found_raw, found_url = await self._image_by_id(wanted, stream_id)
+            # 模型点名的 msg_id 只认本会话里的消息。
+            found_raw, found_url = await self._image_by_id(wanted, stream_id, scoped=True)
             if found_raw:
                 raw, image_url, source, stale = found_raw, found_url, "指定的消息", 0
             else:
@@ -11937,9 +12004,15 @@ class ImageSearcherPlugin(MaiBotPlugin):
     async def search_status(self, task_id: str = "", **kwargs: Any) -> dict[str, Any]:
         if self._tasks is None:
             return {"success": False, "content": "插件尚未初始化"}
-        task = self._tasks.get(task_id) if task_id else None
+        stream_id = self._stream_id(kwargs)
+        user_id = self._user_id(kwargs)
+        task = (
+            self._tasks.get_for(task_id, stream_id=stream_id, user_id=user_id)
+            if task_id
+            else None
+        )
         if task is None:
-            task = self._latest_task(self._stream_id(kwargs), self._user_id(kwargs))
+            task = self._latest_task(stream_id, user_id)
         if task is None:
             message = (
                 f"没有找到对应的搜索任务，可能已经清掉了"

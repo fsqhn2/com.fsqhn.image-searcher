@@ -711,3 +711,32 @@ class NameCloseTest(unittest.TestCase):
     def test_cjk_names_are_not_judged_by_string_similarity(self) -> None:
         """中文昵称对应的是拼音 handle，按字面比一定判错。"""
         self.assertTrue(handles.name_close("小仓千代w", "xiaocang"))
+
+
+class CollectorNameTest(unittest.TestCase):
+    """769a：@FFeadzyEvY4ieiQ「私房写真摄影」是集图/约拍号，不是作者本人。"""
+
+    def test_topic_only_names_are_collectors(self) -> None:
+        for name in (
+            "私房写真摄影",
+            "美图分享",
+            "福利图集",
+            "街拍少女",
+            "Cosplay 写真",
+        ):
+            self.assertTrue(handles.looks_like_collector_name(name), name)
+
+    def test_names_with_a_person_are_kept(self) -> None:
+        for name in ("小梅ｻﾝ", "老王摄影", "林关欣", "染三ran3", "Kuuko", "私房摄影师阿明"):
+            self.assertFalse(handles.looks_like_collector_name(name), name)
+
+    def test_empty_is_not_a_collector(self) -> None:
+        self.assertFalse(handles.looks_like_collector_name(""))
+        self.assertFalse(handles.looks_like_collector_name("   "))
+
+    def test_booking_bio(self) -> None:
+        self.assertTrue(handles.is_booking_bio("五年私房摄影师，私信约拍，最近坐标，青岛"))
+        self.assertTrue(handles.is_booking_bio("接单中｜门槛咨询｜有偿出图"))
+        # 纯爱好、纯介绍的不算：那只是她的简介，不是接单话术。
+        self.assertFalse(handles.is_booking_bio("喜欢拍照，随便发发"))
+        self.assertFalse(handles.is_booking_bio(""))

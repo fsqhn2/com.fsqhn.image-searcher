@@ -33,8 +33,13 @@ SOTWE_TITLE_SUFFIX_RE = re.compile(r"\s*[-–—]\s*(?:Twitter|X).*$", re.I)
 # `on` 两边不一定有空格：中文名紧贴着写（`关先生on X: "…"`），老规则的 `\s+`
 # 要求空格，匹配不上就退回整条标题。前面那个 lookbehind 是为了别把名字里的
 # `on` 当成连接词（`Nikon X: …` 不该切成 `Nik`）。
+# 连接词会跟界面语言走：X 的手机端按系统语言显示，同一条帖在阿拉伯语界面下
+# 就是 `panpiano على X: "…"`（token 里 0161071ddd14 那单，整条标题被当成名字摆
+# 上了首屏），法语 `sur`、德语 `auf`、西语 `en`、意语 `su` 也都见过。所以连接
+# 词收成一张小表，不只认 `on`。
+_X_ON_CONNECTORS = "on|auf|sur|en|su|em|na|di|على|في|علی"
 X_ON_TITLE_RE = re.compile(
-    r"^(?P<name>.+?)(?<![A-Za-z0-9_])on\s*(?:X|Twitter)\s*[:：]\s*(?P<text>.*)$",
+    r"^(?P<name>.+?)(?<![A-Za-z0-9_])(?:" + _X_ON_CONNECTORS + r")\s*(?:X|Twitter)\s*[:：]\s*(?P<text>.*)$",
     re.I | re.S,
 )
 # 没有正文的那种标题：`Tsuki_月隐on X / X`。这种多半是 X 的页面标题被搜索引擎
@@ -42,9 +47,12 @@ X_ON_TITLE_RE = re.compile(
 # 带着 `on` 一路去各平台搜（cf7d 那单搜的是「Tsuki_月隐on」，白搜一轮）。
 # lookbehind 同上：`Nikon X` 这种名字自带 `on` 的不切。
 X_ON_TAIL_RE = re.compile(
-    r"^(?P<name>.+?)(?<![A-Za-z0-9_])on\s*(?:X|Twitter)(?:\s*/\s*(?:X|Twitter))?\s*$",
+    r"^(?P<name>.+?)(?<![A-Za-z0-9_])(?:" + _X_ON_CONNECTORS + r")\s*(?:X|Twitter)(?:\s*/\s*(?:X|Twitter))?\s*$",
     re.I,
 )
+# 搜索引擎截断标题时会在尾巴上留省略号：`… #ノエラート ...`。名字只取连接词前
+# 那截，还剩下的省略号要剪掉，不然「👤 名字」后面挂着一串点。
+_TRAILING_ELLIPSIS_RE = re.compile(r"(?:\s*(?:\.{2,}|…))+\s*$")
 # 正文外面那圈引号：中英文、单双引号、书名号都有，剥掉再展示。
 _TITLE_QUOTE_CHARS = "\"'“”‘’「」『』"
 # x.com 页面标题的尾巴：「名字 (@handle) / X」。账号先被抽走，这条再收后缀。
@@ -620,13 +628,17 @@ def x_title_name(title: str = "") -> str:
     ``kiko on X: "Happy Halloween!"`` 整条拿去抽名字，就会把 Halloween 当成
     人名，一路推出 @halloween 和 leakgallery.com/Halloween。中文名常直接把
     ``on`` 贴在后面（``关先生on X: "…"``），所以 ``on`` 前的空白不是必须的。
+    连接词会跟 X 的界面语言变（阿拉伯语 ``على X``、法语 ``sur X``），见上面那张小表；
+    搜索引擎截断留下的省略号一并剪掉。
     """
     text = (title or "").strip()
     found = X_ON_TITLE_RE.match(text)
     if found:
-        return found.group("name").strip()
+        return _TRAILING_ELLIPSIS_RE.sub("", found.group("name").strip()).strip()
     tail = X_ON_TAIL_RE.match(text)
-    return tail.group("name").strip() if tail else text
+    if tail:
+        return _TRAILING_ELLIPSIS_RE.sub("", tail.group("name").strip()).strip()
+    return _TRAILING_ELLIPSIS_RE.sub("", text).strip()
 
 
 def x_title_text(title: str = "") -> str:

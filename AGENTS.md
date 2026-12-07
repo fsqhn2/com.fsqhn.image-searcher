@@ -13,7 +13,7 @@ MaiBot 插件：群里发图反查原始出处与社交账号。四家以图搜�
 | `core/vision.py` | 拼图复核、水印两步读、降级判定 |
 | `core/grok.py` · `core/identity.py` | Grok 检索与排序；微博 UID/昵称、按名字跨平台找号 |
 | `core/formatting.py` | 转发节点、文案、miss 布局、trace |
-| `tests/` | 1250 项 unittest |
+| `tests/` | 1277 项 unittest |
 
 ## 主干
 
