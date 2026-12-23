@@ -431,6 +431,24 @@ class WeiboClueTest(unittest.TestCase):
         self.assertFalse(handles.has_cjk("kuru_xox"))
 
 
+class SentenceLikeTest(unittest.TestCase):
+    """漫画对话框整句不是水印、不是人名（s-20261217-2044）。"""
+
+    def test_chinese_sentence_is_flagged(self) -> None:
+        self.assertTrue(handles.looks_like_sentence("你就给我 艾草 再跟我说 说这几个字"))
+        self.assertTrue(handles.looks_like_sentence("你就给我 艾草 再跟我说 说这几个字。"))
+        self.assertTrue(handles.looks_like_sentence("再跟我说说这几个字？"))
+
+    def test_names_are_not_flagged(self) -> None:
+        self.assertFalse(handles.looks_like_sentence("咲鱼咔咔"))
+        self.assertFalse(handles.looks_like_sentence("小优优子"))
+        self.assertFalse(handles.looks_like_sentence("纸悦 Etsu_ko"))
+        self.assertFalse(handles.looks_like_sentence("Mio Kuuko"))
+        self.assertFalse(handles.looks_like_sentence("@cosplay吧"))
+        self.assertFalse(handles.looks_like_sentence(""))
+        self.assertFalse(handles.looks_like_sentence("小仓 千代"))
+
+
 class TitleAuthorTest(unittest.TestCase):
     """转载站标题里的作者名，以及它能展开成哪些 X 账号。"""
 
@@ -446,6 +464,31 @@ class TitleAuthorTest(unittest.TestCase):
             handles.title_author("求这张图出处有没有大佬知道这个coser是谁谢谢"), ""
         )
         self.assertEqual(handles.title_author("染三ran3"), "")
+
+    def test_sentence_like_title_is_not_a_name(self):
+        """正文带逗号的整句帖子标题不是人名（s-20261217-2044 的 OurPlay 帖）。"""
+        self.assertEqual(
+            handles.title_author("你知道吗安吉拉太好用了,边狱巴士公司玩家社区-OurPlay星球"),
+            "",
+        )
+
+    def test_request_post_question_is_not_a_name(self):
+        """求图帖里的问句不是人名（s-20261222-1551 的 NGA 求助帖）。"""
+        self.assertEqual(handles.request_name("求这张图出处！ NGA玩家社区"), "")
+        self.assertEqual(handles.title_author("求这张图出处！ NGA玩家社区"), "")
+
+    def test_request_post_yields_the_name_inside_it(self) -> None:
+        """求资源帖唯一有用的是里面的人名：946e 那单把整句当名字，白跑一轮反查。"""
+        self.assertEqual(
+            handles.title_author("求大佬整理悠宝三岁最新合集- 咖啡馆- 萌の领域"),
+            "悠宝三岁",
+        )
+        self.assertEqual(handles.request_name("求大佬整理悠宝三岁最新合集"), "悠宝三岁")
+        self.assertEqual(handles.request_name("求分享 小仓千代w 的合集"), "小仓千代w")
+        # 抽不出人名的不猜
+        self.assertEqual(handles.request_name("求这张图出处有没有大佬知道这个coser是谁谢谢"), "")
+        self.assertEqual(handles.request_name("染三ran3 - 露露卡[108P7V-1.23GB]"), "")
+        self.assertEqual(handles.request_name(""), "")
 
     def test_variants_expand_by_repetition(self):
         self.assertEqual(
@@ -740,3 +783,23 @@ class CollectorNameTest(unittest.TestCase):
         # 纯爱好、纯介绍的不算：那只是她的简介，不是接单话术。
         self.assertFalse(handles.is_booking_bio("喜欢拍照，随便发发"))
         self.assertFalse(handles.is_booking_bio(""))
+
+
+class CreditNameTest(unittest.TestCase):
+    """水印上的中文署名：``By绝世愚人`` → ``绝世愚人``（s-20261222-1555）。"""
+
+    def test_credit_prefix_is_stripped(self) -> None:
+        self.assertEqual(handles.credit_name("By绝世愚人"), "绝世愚人")
+        self.assertEqual(handles.credit_name("by 绝世愚人"), "绝世愚人")
+        self.assertEqual(handles.credit_name("©绝世愚人"), "绝世愚人")
+        self.assertEqual(handles.credit_name("By泡也忘A"), "泡也忘A")
+        self.assertEqual(handles.credit_name("绝世愚人"), "绝世愚人")
+
+    def test_non_names_are_rejected(self) -> None:
+        self.assertEqual(handles.credit_name("润20/次 绝对领域"), "")
+        self.assertEqual(handles.credit_name("你为什么哭啊？终于能了多亏我装得这么文静"), "")
+        self.assertEqual(handles.credit_name("小红书"), "")
+        self.assertEqual(handles.credit_name("cosplay吧"), "")
+        self.assertEqual(handles.credit_name("@绝世愚人"), "")
+        self.assertEqual(handles.credit_name("Ryomky"), "")
+        self.assertEqual(handles.credit_name(""), "")

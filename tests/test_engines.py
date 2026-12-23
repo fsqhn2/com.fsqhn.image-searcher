@@ -17,12 +17,14 @@ from core.engines import (  # noqa: E402
     Candidate,
     EngineError,
     host_image_publicly,
+    IqdbEngine,
     LensEngine,
     YandexEngine,
     _ATTEMPT_TIMEOUT,
     is_yandex_shell_page,
     merge_candidates,
     normalize_yandex_routes,
+    parse_iqdb_results,
     reference_candidates,
     to_yandex_candidate,
     verify_candidate,
@@ -1412,5 +1414,152 @@ class SauceNaoSourceTest(unittest.TestCase):
         )
         self.assertEqual(items[0].url, "https://gelbooru.com/index.php?id=7452888")
         self.assertEqual(items[0].title, "")
+
+
+class SignatureHandleTest(unittest.TestCase):
+    """reddit 标题里的署名不是页面主人，得单独标出来。
+
+    s-20261208-2038-e152：lens 在 r/GirlsFrontline2 上距离 0 命中，标题写着
+    「Soppo cosplay by Mi Mi Mi (@heyymimimi)」。finalize 把 @heyymimimi 填进
+    handle，下游只看 handle 有没有值就当「结论已经落到人身上」，标题作者反查、
+    搬运站翻候选号、repost 降级全被这一行挡住，结论停在 reddit 页上。
+    """
+
+    def test_reddit_signature_is_marked(self) -> None:
+        item = Candidate(
+            engine="lens",
+            url=(
+                "https://www.reddit.com/r/GirlsFrontline2/comments/1wn1g3c/"
+                "soppo_cosplay_by_mi_mi_mi_heyymimimi/"
+            ),
+            source="Reddit",
+            title="Soppo cosplay by Mi Mi Mi (@heyymimimi) : r/GirlsFrontline2",
+        ).finalize()
+        # 账号本身要留着——它是这条搬运页上唯一能通向本人的线索。
+        self.assertEqual(item.handle, "@heyymimimi")
+        self.assertTrue(item.signature_handle)
+
+    def test_gallery_title_handle_is_the_owner(self) -> None:
+        """图集站的标题就是页面主人自己写的，不算署名。"""
+        item = Candidate(
+            engine="lens",
+            url="https://galleryepic.com/post/1",
+            title="Vivian cosplay by KURU (@kuru_xox)",
+        ).finalize()
+        self.assertEqual(item.handle, "@kuru_xox")
+        self.assertFalse(item.signature_handle)
+
+    def test_x_post_handle_from_url_is_the_owner(self) -> None:
+        item = Candidate(
+            engine="lens",
+            url="https://x.com/ayawan1012/status/1",
+            title="",
+        ).finalize()
+        self.assertEqual(item.handle, "@ayawan1012")
+        self.assertFalse(item.signature_handle)
+
+
+class IqdbParseTest(unittest.TestCase):
+    """IQDB 的结果页解析：每个结果一张 table，similarity 与链接都在块里。
+
+    2026-12-11 实测样本就是下面这个结构：`<td class='image'><a href=…>` 给原站链接、
+    `class='service-icon'` 给站点名、`<td>50% similarity</td>` 给相似度。
+    """
+
+    BLOCK = (
+        "<div><table><tr><th>{head}</th></tr>"
+        "<tr><td class='image'><a href=\"{url}\"><img src=\"{thumb}\" alt=\"Rating: s Tags: long_hair\"></a></td></tr>"
+        "<tr><td><img alt=\"icon\" src=\"/icon/zerochan.ico\" class=\"service-icon\">{site}</td></tr>"
+        "<tr><td>1500×1000 [Safe]</td></tr>"
+        "<tr><td>{sim}% similarity</td></tr></table></div>"
+    )
+
+    def _page(self, *blocks: str) -> str:
+        return "<html><body><h2>Search results</h2>" + "".join(blocks) + "</body></html>"
+
+    def test_best_match_is_parsed(self) -> None:
+        page = self._page(
+            self.BLOCK.format(
+                head="Best match",
+                url="https://yande.re/post/show/254029",
+                thumb="/moe.imouto/6/e/e/6eed.jpg",
+                site="yande.re",
+                sim=100,
+            )
+        )
+        items = parse_iqdb_results(page, min_similarity=70)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].url, "https://yande.re/post/show/254029")
+        self.assertEqual(items[0].title, "yande.re")
+        self.assertEqual(items[0].similarity, 100.0)
+        # 缩略图是站内相对路径，要比指纹就得补成绝对地址
+        self.assertEqual(items[0].image_url, "https://iqdb.org/moe.imouto/6/e/e/6eed.jpg")
+
+    def test_protocol_relative_link_gets_https(self) -> None:
+        page = self._page(
+            self.BLOCK.format(
+                head="Possible match",
+                url="//konachan.com/post/show/200844",
+                thumb="//konachan/b/2/2/b22e.jpg",
+                site="konachan.com",
+                sim=92,
+            )
+        )
+        items = parse_iqdb_results(page, min_similarity=70)
+        self.assertEqual(items[0].url, "https://konachan.com/post/show/200844")
+        self.assertEqual(items[0].image_url, "https://konachan/b/2/2/b22e.jpg")
+
+    def test_low_similarity_is_dropped(self) -> None:
+        """真人图实测最高 50%：阈值 70 时一条都不该留。"""
+        page = self._page(
+            self.BLOCK.format(
+                head="Possible match",
+                url="http://www.zerochan.net/3753449",
+                thumb="/zerochan/5/c/6/5c69.jpg",
+                site="Zerochan",
+                sim=50,
+            )
+        )
+        self.assertEqual(parse_iqdb_results(page, min_similarity=70), [])
+
+    def test_no_relevant_matches_does_not_swallow_possible_matches(self) -> None:
+        """实测同一页里「No relevant matches」和「Possible match」是并存的。"""
+        page = self._page(
+            "<div class='nomatch'><table><tr><th>No relevant matches</th></tr>"
+            "<tr><td>Could not find your image.</td></tr></table></div>",
+            self.BLOCK.format(
+                head="Possible match",
+                url="https://danbooru.donmai.us/posts/1",
+                thumb="/danbooru/1.jpg",
+                site="danbooru",
+                sim=88,
+            ),
+        )
+        items = parse_iqdb_results(page, min_similarity=70)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].url, "https://danbooru.donmai.us/posts/1")
+
+    def test_empty_page(self) -> None:
+        self.assertEqual(parse_iqdb_results("", min_similarity=70), [])
+        self.assertEqual(parse_iqdb_results("<html></html>", min_similarity=70), [])
+
+
+class IqdbEngineDeadlineTest(unittest.TestCase):
+    """IQDB 自带时限：以前按 engine_timeout × 0.6 折成 35 秒，三单全被砍成超时。
+
+    2026-12-11 11:33 那三单（537b/22d8/8eac）日志里全是 `{'iqdb': 'TimeoutError: '}`，
+    实测单次 27~37 秒，正好卡在 35 秒线上。现在它自己报时限，跟 engine_timeout 脱钩。
+    """
+
+    def test_deadline_comes_from_its_own_timeout(self) -> None:
+        engine = IqdbEngine(timeout=75)
+        self.assertEqual(engine.timeout, 75)
+        # 外层比 HTTP 超时多 5 秒，留出解析与线程收尾
+        self.assertEqual(engine.deadline_seconds, 80.0)
+
+    def test_default_timeout_covers_measured_runs(self) -> None:
+        engine = IqdbEngine()
+        self.assertEqual(engine.timeout, 75)
+        self.assertGreaterEqual(engine.timeout, 60)
 
 

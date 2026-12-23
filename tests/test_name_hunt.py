@@ -94,6 +94,27 @@ class TitleNameCandidatesTest(unittest.TestCase):
             self.assertNotIn(junk, names)
 
 
+class RequestPostNameTest(unittest.TestCase):
+    """求资源帖被降级之后，标题里那个人名还得能抽出来去各平台查。
+
+    946e 那单的 best 是 moezone 的「求大佬整理悠宝三岁最新合集」（距离 2），旧逻辑
+    把整句当名字，按名字找号那条腿拿它搜了一圈，什么都没对上。
+    """
+
+    def test_name_is_taken_from_downgraded_request_post(self) -> None:
+        module, plugin, _ = _plugin()
+        page = module.Candidate(
+            engine="lens",
+            url="https://www.moezone.app/forum/907171.html",
+            title="求大佬整理悠宝三岁最新合集- 咖啡馆- 萌の领域",
+            platform="moezone.app",
+            distance=2,
+            status="suspect",
+            downgrade="request",
+        )
+        self.assertEqual(plugin._title_name_candidates([page]), ["悠宝三岁"])
+
+
 class TitleNameCjkHeadTest(unittest.TestCase):
     """中文标题里的作品名不能跟着人名一起进检索词。
 
@@ -477,6 +498,21 @@ class LeadPagesHandlePriorityTest(unittest.TestCase):
         page = self._page(module, "https://x2.example/kuukow002/", "KuukoW")
         page.handle = "@kuukow002"
         self.assertEqual(plugin._lead_pages([page], page), [])
+
+    def test_forum_page_is_not_a_title_author_lead(self) -> None:
+        """论坛求助帖的标题不是人名：s-20261222-1551 的 NGA 帖搜出假号 @NGANGANGA。"""
+        module, plugin, _ = _plugin()
+        best = self._page(
+            module,
+            "https://www.233leyuan.com/post-detail/2121098286126825472",
+            "《战舰世界》对决有毒？队友全是人坤脚本，把把送人头",
+        )
+        nga = self._page(
+            module,
+            "https://bbs.nga.cn/read.php?tid=47533461",
+            "求这张图出处！ NGA玩家社区",
+        )
+        self.assertEqual(plugin._lead_pages([best, nga], best), [])
 
 
 class TitleDirectHandleTest(unittest.TestCase):
@@ -1196,6 +1232,37 @@ class WatermarkNameCandidatesTest(unittest.TestCase):
         names = plugin._with_watermark_names(["咲鱼咔咔"], {"watermark": "@咲鱼咔咔"})
         self.assertEqual(names, ["咲鱼咔咔"])
 
+    def test_sentence_watermark_is_not_a_name(self) -> None:
+        """漫画对话框整句被读成水印：那是台词，不拿去做按名字找号。"""
+        _module, plugin = self._plugin()
+        names = plugin._with_watermark_names(
+            ["Tsuki_月隐"], {"watermark": "你就给我 艾草 再跟我说 说这几个字"}
+        )
+        self.assertEqual(names, ["Tsuki_月隐"])
+        self.assertEqual(
+            plugin._with_watermark_names(
+                [], {"watermark_name": "你就给我 艾草 再跟我说 说这几个字"}
+            ),
+            [],
+        )
+
+
+class SearchableNameTest(unittest.TestCase):
+    """整句台词不值得花一次网页检索额度。"""
+
+    def test_sentence_is_not_searchable(self) -> None:
+        module, _plugin_obj, _config = _plugin()
+        searchable = module.ImageSearcherPlugin._searchable_name
+        self.assertFalse(searchable("你就给我 艾草 再跟我说 说这几个字"))
+        self.assertFalse(searchable("再跟我说说这几个字？"))
+
+    def test_real_name_is_still_searchable(self) -> None:
+        module, _plugin_obj, _config = _plugin()
+        searchable = module.ImageSearcherPlugin._searchable_name
+        self.assertTrue(searchable("咲鱼咔咔"))
+        self.assertTrue(searchable("纸悦 Etsu_ko"))
+        self.assertTrue(searchable("Mio Kuuko"))
+
 
 class NameHuntDisplayTest(unittest.TestCase):
     """展示：只找到主页时列出来，并注明名字是从标题／模型读出来的。"""
@@ -1638,6 +1705,38 @@ class HuntNameTextTest(unittest.TestCase):
         clean = module.ImageSearcherPlugin._hunt_name_text
         self.assertEqual(clean("someone@qq.com"), "")
         self.assertEqual(clean("name@"), "")
+
+    def test_strips_credit_prefix(self) -> None:
+        """``By绝世愚人`` 是中文署名：按名字搜之前要先把 By 剥掉。"""
+        module, _plugin_obj, _config = _plugin()
+        clean = module.ImageSearcherPlugin._hunt_name_text
+        self.assertEqual(clean("By绝世愚人"), "绝世愚人")
+        self.assertEqual(clean("by 泡也忘A"), "泡也忘A")
+
+
+class CreditWatermarkRereadTest(unittest.TestCase):
+    """s-20261222-1555：图右下角写着 By绝世愚人，重读不能因为没 @ 就丢掉。"""
+
+    def _run(self, watermark, text=""):
+        _module, plugin, _config = _plugin()
+
+        async def fake_read(source, *, data_url="", label="", extra_data_url=""):
+            return {"ok": True, "watermark": watermark, "watermark_text": text}
+
+        plugin._read_watermark = fake_read
+        info: dict = {}
+        asyncio.run(plugin._reread_one(info, [], set(), b"orig", data_url="", label=""))
+        return plugin, info
+
+    def test_credit_watermark_is_kept(self) -> None:
+        plugin, info = self._run("By绝世愚人", "润20/次 绝对领域")
+        self.assertEqual(info.get("watermark"), "By绝世愚人")
+        self.assertEqual(plugin._hunt_name_text(info["watermark"]), "绝世愚人")
+        self.assertIn("绝世愚人", plugin._watermark_name_set(info))
+
+    def test_slogan_is_not_a_name(self) -> None:
+        _plugin_obj, info = self._run("润20/次 绝对领域", "润20/次 绝对领域")
+        self.assertEqual(info, {})
 
 
 if __name__ == "__main__":

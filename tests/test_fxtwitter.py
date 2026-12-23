@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from core import fxtwitter
 
@@ -446,3 +447,36 @@ class ProfileStateTest(unittest.TestCase):
             fxtwitter.parse_profile({"code": 500, "message": "oops"}),
             fxtwitter.PROFILE_UNKNOWN,
         )
+
+
+class ParseCreatedAtTest(unittest.TestCase):
+    """同图多号要靠 created_at 分先后（s-20261215-1143）。"""
+
+    def test_rfc2822_becomes_utc(self) -> None:
+        parsed = fxtwitter.parse_created_at("Fri Oct 16 12:58:55 +0000 2026")
+        self.assertEqual(parsed, datetime(2026, 10, 16, 12, 58, 55, tzinfo=timezone.utc))
+
+    def test_offset_is_converted_to_utc(self) -> None:
+        parsed = fxtwitter.parse_created_at("Sat Oct 17 21:58:55 +0900 2026")
+        self.assertEqual(parsed, datetime(2026, 10, 17, 12, 58, 55, tzinfo=timezone.utc))
+        self.assertEqual(parsed.utcoffset(), timedelta(0))
+
+    def test_naive_time_is_treated_as_utc(self) -> None:
+        parsed = fxtwitter.parse_created_at("Fri Oct 16 12:58:55 2026")
+        self.assertEqual(parsed, datetime(2026, 10, 16, 12, 58, 55, tzinfo=timezone.utc))
+
+    def test_empty_or_garbage_returns_none(self) -> None:
+        self.assertIsNone(fxtwitter.parse_created_at(""))
+        self.assertIsNone(fxtwitter.parse_created_at("   "))
+        self.assertIsNone(fxtwitter.parse_created_at("昨天"))
+        self.assertIsNone(fxtwitter.parse_created_at("not a date"))
+
+    def test_parse_tweet_keeps_created_at(self) -> None:
+        payload = {
+            "code": 200,
+            "tweet": {"id": "2105323638505574585", "created_at": "Fri Oct 16 12:58:55 +0000 2026"},
+        }
+        tweet = fxtwitter.parse_tweet(payload, tweet_id="2105323638505574585")
+        self.assertTrue(tweet.ok)
+        self.assertEqual(tweet.created_at, "Fri Oct 16 12:58:55 +0000 2026")
+        self.assertEqual(fxtwitter.parse_created_at(tweet.created_at).month, 10)

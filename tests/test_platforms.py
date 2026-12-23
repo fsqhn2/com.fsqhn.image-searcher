@@ -273,10 +273,97 @@ class OtherAccountsHuntTest(unittest.TestCase):
         self.assertEqual(weibo[0]["followers"], 52000)
         self.assertIn("按 X @usagi_rr", weibo[0]["source"])
 
+    def test_bilibili_same_name_noise_is_not_listed(self) -> None:
+        """B 站搜不到人时会回一串「相关号」，名字对不上的不许当线索摆出去。
+
+        537b 拿 shenhuyan671797 去 B 站搜，回来的是「bili_75579684928」「zhu回来了」
+        「freetadey」；22d8 拿 thaiwang 搜，回来的是「Banbi扁哥」「TUCvintage」。这些
+        号跟这张图没有任何关系，只是搜索接口的兜底推荐，列出去等于骗用户。
+        """
+        module, plugin = self._plugin()
+        best = _candidate(
+            module,
+            "https://x.com/shenhuyan671797/status/1",
+            distance=1,
+            status="match",
+            handle="@shenhuyan671797",
+            platform="X (Twitter)",
+        )
+        noise = [
+            {"mid": "1", "name": "bili_75579684928", "url": "https://space.bilibili.com/1"},
+            {"mid": "2", "name": "zhu回来了", "url": "https://space.bilibili.com/2"},
+            {"mid": "3", "name": "freetadey", "url": "https://space.bilibili.com/3"},
+        ]
+
+        async def bilibili_accounts(keyword, budget=None):
+            return noise
+
+        with (
+            mock.patch.object(module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None),
+            mock.patch.object(plugin, "_bilibili_accounts", bilibili_accounts),
+            mock.patch.object(plugin, "_search_weibo_users", mock.AsyncMock(return_value=[])),
+        ):
+            info = asyncio.run(plugin._hunt_other_accounts([best], best, None))
+        self.assertIsNone(info)
+
+    def test_bilibili_same_name_is_kept_when_it_really_matches(self) -> None:
+        """名字真对得上才留：B 站昵称里带着这个 handle。"""
+        module, plugin = self._plugin()
+        best = _candidate(
+            module,
+            "https://x.com/shenhuyan671797/status/1",
+            distance=1,
+            status="match",
+            handle="@shenhuyan671797",
+            platform="X (Twitter)",
+        )
+
+        async def bilibili_accounts(keyword, budget=None):
+            return [
+                {"mid": "9", "name": "Shenhuyan", "url": "https://space.bilibili.com/9"},
+                {"mid": "2", "name": "zhu回来了", "url": "https://space.bilibili.com/2"},
+            ]
+
+        with (
+            mock.patch.object(module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None),
+            mock.patch.object(plugin, "_bilibili_accounts", bilibili_accounts),
+            mock.patch.object(plugin, "_search_weibo_users", mock.AsyncMock(return_value=[])),
+        ):
+            info = asyncio.run(plugin._hunt_other_accounts([best], best, None))
+        assert info is not None
+        self.assertEqual([row["handle"] for row in info["accounts"]], ["9"])
+
     def test_switch_off_returns_none(self) -> None:
         module, plugin = self._plugin(other_platforms=False)
         item = _candidate(module, "https://www.tiktok.com/@starrychibun/video/7301")
         self.assertIsNone(asyncio.run(plugin._hunt_other_accounts([item], None, 123)))
+
+
+class EngineDeadlineTest(unittest.TestCase):
+    """引擎时限：自己报时限的用自己的，别被 engine_timeout 统一折算砍掉。"""
+
+    def _plugin(self):
+        module = import_plugin()
+        plugin = object.__new__(module.ImageSearcherPlugin)
+        config = mock.Mock()
+        config.plugin.engine_timeout = 50
+        plugin._plugin_config_instance = config
+        try:
+            plugin.config = config
+        except AttributeError:
+            pass
+        return module, plugin
+
+    def test_engine_with_own_deadline_wins(self) -> None:
+        """IQDB 自带 deadline_seconds：engine_timeout 50 也砍不到它。"""
+        module, plugin = self._plugin()
+        plugin._engines = {"iqdb": module.IqdbEngine(timeout=75)}
+        self.assertEqual(plugin._engine_deadline("iqdb"), 80.0)
+
+    def test_others_still_use_engine_timeout(self) -> None:
+        module, plugin = self._plugin()
+        plugin._engines = {"lens": types.SimpleNamespace(deadline_factor=2)}
+        self.assertEqual(plugin._engine_deadline("lens"), 105.0)
 
 
 class BilibiliNameHuntTest(unittest.TestCase):

@@ -689,7 +689,7 @@ _PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
             r"(?!/(?:videos|posts|photos|reel|watch|story|permalink|media|share)/)",
             re.I,
         ),
-        frozenset({"profile.php", "pages", "groups", "watch", "reel", "share", "login"}),
+        handles.PAGE_SEGMENTS["Facebook"],
     ),
     ("YouTube", re.compile(r"(?<![A-Za-z0-9-])youtube\.com/@([A-Za-z0-9_.-]{2,30})", re.I), frozenset()),
     ("小红书", re.compile(r"(?<![A-Za-z0-9-])xiaohongshu\.com/user/profile/([0-9a-f]{10,40})", re.I), frozenset()),

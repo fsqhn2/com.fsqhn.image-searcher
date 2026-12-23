@@ -33,6 +33,7 @@ from .core import (
     paid,
     paywall,
     platforms,
+    render,
     resultcache,
     same_person,
     searchpage,
@@ -47,6 +48,7 @@ from .core.engines import (
     BaiduEngine,
     Candidate,
     EngineError,
+    IqdbEngine,
     LensEngine,
     SauceNaoEngine,
     YandexEngine,
@@ -59,6 +61,7 @@ from .core.engines import (
 from .core.extract import (
     dead_site,
     dedupe_accounts,
+    is_forum_page,
     is_pixiv_platform,
     is_repost_page,
     is_request_post,
@@ -417,6 +420,40 @@ class BaiduConfig(EngineConfig):
     )
 
 
+class IqdbConfig(EngineConfig):
+    """IQDB 二次元图库反查：免 key、返回 HTML、慢，只对插画有用。"""
+
+    __ui_label__ = "IQDB 引擎（二次元图库，免 key）"
+    __ui_icon__ = "images"
+
+    max_results: int = Field(
+        default=4,
+        description="IQDB 一次会给几十条相似度，取前几条够用。它对真人图最高也只有 50% 左右，多留的都是噪声。",
+        json_schema_extra=_ui("每次保留几条", "建议 4。"),
+        ge=1,
+        le=20,
+    )
+    min_similarity: int = Field(
+        default=70,
+        description="低于这个相似度直接丢掉。实测真人图 16 条最高只有 50%，70 以下基本是噪声。",
+        json_schema_extra=_ui("最低相似度（%）", "默认 70。"),
+        ge=0,
+        le=100,
+    )
+    timeout: float = Field(
+        default=75.0,
+        description=(
+            "IQDB 自己的时限（秒），不跟 engine_timeout 挂钩。实测一次 27~37 秒，"
+            "偶尔更慢；以前按 engine_timeout 的 0.6 折成 35 秒，连着三单全被砍成超时。"
+        ),
+        json_schema_extra=_ui(
+            "引擎时限（秒）", "默认 75。实测一次 27~37 秒，低于 60 会开始偶发超时。"
+        ),
+        ge=10,
+        le=180,
+    )
+
+
 class SauceNaoConfig(EngineConfig):
     """SauceNAO 插画库，需要 key，还负责判断这张图是不是插画。"""
 
@@ -490,11 +527,11 @@ class EnginesConfig(PluginConfigBase):
     __ui_label__ = "引擎优先级"
 
     priority: list[str] = Field(
-        default_factory=lambda: ["lens", "yandex", "baidu", "saucenao"],
+        default_factory=lambda: ["lens", "yandex", "baidu", "saucenao", "iqdb"],
         description="照片路线（默认）的引擎优先级。数组顺序就是优先级，越靠前越优先采用、越靠前展示。",
         json_schema_extra=_ui(
             "照片路线 · 引擎优先级（调整顺序即可）",
-            "可填 lens、yandex、baidu、saucenao。把想优先用的引擎放到前面就是提高它的优先级，删掉某个名字即不使用它。",
+            "可填 lens、yandex、baidu、saucenao、iqdb。把想优先用的引擎放到前面就是提高它的优先级，删掉某个名字即不使用它。",
         ),
     )
     priority_drawn: list[str] = Field(
@@ -913,18 +950,34 @@ class PluginSectionConfig(PluginConfigBase):
         description="结果以合并转发发出去时，每条消息上方显示的昵称。",
         json_schema_extra=_ui("转发昵称", "随便改，只影响显示。"),
     )
+    first_result_mode: str = Field(
+        default="forward",
+        description=(
+            "首次结果用什么方式发：forward = 合并转发卡片（默认），"
+            "text = 一条普通图文消息（结论 + 最多 3 张图），"
+            "image = 把结论画成一张长图再发（后面跟最多 3 张关键图）。"
+            "不管这里选哪个，群里都能用「更多」「直发」「图」「转发」临时换一种发法。"
+        ),
+        json_schema_extra=_ui(
+            "首次结果发送方式",
+            "forward = 合并转发卡片（默认）；text = 普通图文消息；image = 结论画成一张长图。",
+        ),
+    )
     plain_first_reply: bool = Field(
         default=False,
         description=(
-            "首次结果改成普通图文消息（一段结论 + 最多 3 张图），不再用合并转发。"
-            "默认关闭：关着就走合并转发卡片，和以前一样；打开后一定看得见，"
-            "但群里会多占一行。不管开关怎么设，「更多」始终是合并转发。"
+            "已由 first_result_mode 取代，仅为兼容旧配置保留："
+            "这里的 true 会在 first_result_mode 没写时按 text 处理。"
         ),
-        json_schema_extra=_ui(
-            "首次结果用普通图文消息",
-            "默认关闭 = 用合并转发卡片。打开后首次结果是一条图文消息，"
-            "适合合并转发老是显示不出来的环境。",
+        json_schema_extra=_ui("（旧）首次结果用普通图文消息", "新配置请用上面的 first_result_mode。"),
+    )
+    result_card_image: bool = Field(
+        default=False,
+        description=(
+            "已由 first_result_mode 取代，仅为兼容旧配置保留："
+            "这里的 true 会在 first_result_mode 没写时按 image 处理。"
         ),
+        json_schema_extra=_ui("（旧）结果画成长图发送", "新配置请用上面的 first_result_mode。"),
     )
     task_ttl_minutes: int = Field(
         default=1440,
@@ -1327,6 +1380,7 @@ class ImageSearcherConfig(PluginConfigBase):
     lens: LensConfig = Field(default_factory=LensConfig)
     yandex: YandexConfig = Field(default_factory=YandexConfig)
     baidu: BaiduConfig = Field(default_factory=BaiduConfig)
+    iqdb: IqdbConfig = Field(default_factory=IqdbConfig)
     saucenao: SauceNaoConfig = Field(default_factory=SauceNaoConfig)
     serper: SerperConfig = Field(default_factory=SerperConfig)
     hosting: HostingConfig = Field(default_factory=HostingConfig)
@@ -1788,6 +1842,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
             ),
             "yandex": YandexEngine(global_proxy, section.engine_timeout, config.yandex.routes),
             "baidu": BaiduEngine(global_proxy, section.engine_timeout),
+            "iqdb": IqdbEngine(
+                global_proxy,
+                config.iqdb.timeout,
+                config.iqdb.min_similarity,
+            ),
             "saucenao": SauceNaoEngine(
                 self._pools["saucenao"],
                 global_proxy,
@@ -1858,11 +1917,32 @@ class ImageSearcherPlugin(MaiBotPlugin):
             return str(base["message_id"])
         return ""
 
+    def _first_result_mode(self) -> str:
+        """首发用哪种方式：``forward`` / ``text`` / ``image``。
+
+        `first_result_mode` 优先；老的两个布尔开关（`result_card_image`、
+        `plain_first_reply`）只在它没写时兜底——老部署升级上来行为不该突然变。
+        """
+        section = self.config.plugin
+        mode = str(getattr(section, "first_result_mode", "") or "").strip().lower()
+        if mode in {"forward", "text", "image"}:
+            return mode
+        if bool(getattr(section, "result_card_image", False)):
+            return "image"
+        if bool(getattr(section, "plain_first_reply", False)):
+            return "text"
+        return "forward"
+
     def _latest_task(self, stream_id: str, user_id: str) -> SearchTask | None:
-        """先按 群+用户 找，再退回本群最近一条；Tool 与 Command 的 user_id 未必一致。"""
+        """本会话最近那一单优先；会话里一单都没有时才退回这个人自己的上一单。
+
+        反过来（先按 会话+用户 匹配）在群里会取错：12-10 11:50 3354956006 那单跑完，
+        11:53 另一个用户查「状态」拿到的是他自己 11:22 那单，紧接着不带编号的「直发」
+        又把 11:22 的结果贴了一遍。「更多」「直发」的说明本来写的也是「本会话最近一单」。
+        """
         if self._tasks is None:
             return None
-        return self._tasks.latest_for(stream_id, user_id) or self._tasks.latest_in_stream(stream_id)
+        return self._tasks.recent_in_stream(stream_id) or self._tasks.latest_for(stream_id, user_id)
 
     def _proxy(self) -> list[str]:
         """引擎、候选图下载、AI 检测共用的线路：主代理在前，备代理顶上。
@@ -2293,6 +2373,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
         到，白占额度还拿不到结果（s-20261114-1646-19f7 就是这么丢的）。
         """
         engine = self._engines.get(name)
+        # 引擎自己报时限的（IQDB：一次上传就要半分钟，跟全局 engine_timeout 无关）优先。
+        own = getattr(engine, "deadline_seconds", None)
+        if own:
+            return float(own)
         factor = float(getattr(engine, "deadline_factor", 1) or 1)
         return float(self.config.plugin.engine_timeout) * factor + 5.0
 
@@ -2475,7 +2559,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             if item.status in {"match", "vision"} and is_request_post(item.title):
                 item.status = "suspect"
                 item.downgrade = "request"
-                item.note = "命中的是求图帖（发帖人也在找出处），不能当原帖"
+                item.note = "命中的是求图／求资源帖（有人也在找这张图或这个人的合集），不能当原帖"
 
         ordered = self._rank(candidates, names, prefer_pixiv=sauce is not None)
         # 同一个账号常被 Lens、Yandex、百度一起撞见：只留质量最好的那条，
@@ -2487,6 +2571,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
         pixiv_source, pixiv_pick = await self._track_pixiv_source(ordered, upload, trace)
         if pixiv_pick is not None:
             ordered.insert(0, pixiv_pick)
+        # 同图多号：「下载原图再发一遍」的搬运帖和原创帖在接口上一样，只能比发帖时间。
+        try:
+            await self._order_same_image_x_posts(ordered)
+        except Exception as error:  # noqa: BLE001 - 取不到时间不影响主流程
+            self.ctx.logger.warning("同图多号比对失败：%s", error)
         # 最佳匹配按指纹质量挑，不受引擎顺序影响；指纹距离优先，其次相似度。
         # 插画路线优先取 pixiv 的命中。
         best = self._pick_best(ordered, prefer_pixiv=sauce is not None)
@@ -2507,7 +2596,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             vision_enabled=bool(config.vision.enabled),
             on_repost=bool(config.vision.watermark_on_repost),
             has_best=had_best,
-            has_handle=bool(best is not None and (best.handle or "").strip()),
+            has_handle=bool(handles.own_handle(best)),
             is_drawing=sauce is not None,
             has_upload=bool(upload),
         )
@@ -2645,7 +2734,13 @@ class ImageSearcherPlugin(MaiBotPlugin):
                     vision_enabled=bool(config.vision.enabled),
                     reread_enabled=bool(config.vision.watermark_reread),
                     had_best=had_best,
-                    repost_unresolved=needs_watermark,
+                    repost_unresolved=needs_watermark
+                    or (
+                        best is not None
+                        and best.status == "match"
+                        and not handles.own_handle(best)
+                        and is_repost_site(best.url or "", best.platform or "")
+                    ),
                     watermark_post=str((vision_info or {}).get("watermark_post") or ""),
                     grok_post=str((grok_info or {}).get("post_url") or ""),
                 ):
@@ -2688,7 +2783,13 @@ class ImageSearcherPlugin(MaiBotPlugin):
                             vision_enabled=bool(config.vision.enabled),
                             reread_enabled=bool(config.vision.watermark_reread),
                             had_best=had_best,
-                            repost_unresolved=needs_watermark,
+                            repost_unresolved=needs_watermark
+                    or (
+                        best is not None
+                        and best.status == "match"
+                        and not handles.own_handle(best)
+                        and is_repost_site(best.url or "", best.platform or "")
+                    ),
                             watermark_post=str((vision_info or {}).get("watermark_post") or ""),
                             grok_post=str((grok_info or {}).get("post_url") or ""),
                         )
@@ -2800,7 +2901,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 or best.status == "vision"
                 or (
                     best.status == "match"
-                    and not (best.handle or "").strip()
+                    and not handles.own_handle(best)
                     and not self._is_x(best)
                 )
             )
@@ -2839,7 +2940,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             upload
             and best is not None
             and best.status == "match"
-            and not (best.handle or "").strip()
+            and not handles.own_handle(best)
             and not self._is_x(best)
             and bool(getattr(config.vision, "repost_author", True))
         ):
@@ -2865,7 +2966,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
                     "搬运站翻候选号",
                     "hit" if (repost_author or {}).get("status") == "hit" else ("ran" if repost_author else "none"),
                     (
-                        f"翻过 {len(repost_author.get('scanned') or [])} 个候选号，谁都没发这张"
+                        self._repost_scan_note(repost_author)
                         if repost_author
                         else "候选里没有可翻的 X 号"
                     ),
@@ -2885,7 +2986,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         # 最佳答案就写着「原图在这儿 https://x.com/Ahab_Channel/status/…」。
         help_post: dict[str, Any] | None = None
         if upload and not (
-            best is not None and best.status == "match" and (best.handle or "").strip()
+            best is not None and best.status == "match" and handles.own_handle(best)
         ):
             try:
                 help_post = await self._hunt_help_post(ordered, best, upload)
@@ -2920,7 +3021,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         if (
             best is not None
             and best.status == "match"
-            and not (best.handle or "").strip()
+            and not handles.own_handle(best)
             and is_content_site(best.url or "", best.platform or "")
         ):
             account = str(
@@ -2950,7 +3051,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         if (
             best is not None
             and best.status == "match"
-            and not (best.handle or "").strip()
+            and not handles.own_handle(best)
             and is_repost_site(best.url or "", best.platform or "")
         ):
             self._vlog("搬运页命中但没反查到原作者，降级成线索：%s", best.platform or best.url)
@@ -2966,7 +3067,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         if (
             best is not None
             and best.status == "match"
-            and not (best.handle or "").strip()
+            and not handles.own_handle(best)
             and is_shop_site(best.url or "", best.platform or "")
         ):
             self._vlog("网店商品页命中，降级成线索：%s", best.platform or best.url)
@@ -3114,7 +3215,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             and not (
                 best is not None
                 and best.status == "match"
-                and (best.handle or "").strip()
+                and handles.own_handle(best)
             )
         ):
             async def run_hunt(label: str, coro: Any, budget: float) -> Any:
@@ -3245,7 +3346,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             has_upload=bool(upload),
             names=name_candidates,
             best_status=str(best.status if best is not None else ""),
-            best_handle=str((best.handle or "") if best is not None else ""),
+            best_handle=handles.own_handle(best),
             searched=[title_author_done] if title_author_done else [],
             urls=[str(item.url or "") for item in ordered[:8]],
         ):
@@ -3297,7 +3398,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
             elif (
                 best is not None
                 and best.status == "match"
-                and (best.handle or "").strip()
+                and handles.own_handle(best)
             ):
                 name_trace_note = "已经有指纹对上的结论，不用再按名字找"
             else:
@@ -3348,7 +3449,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         # 唯一入口——c077 那单就卡在这儿，标题里写着名字，却只有「按名字找主页」一条腿。
         bilibili_name: dict[str, Any] | None = None
         already_pinned = bool(
-            best is not None and best.status == "match" and (best.handle or "").strip()
+            best is not None and best.status == "match" and handles.own_handle(best)
         )
         if upload and target_hash is not None and name_candidates and not already_pinned:
             try:
@@ -4244,6 +4345,14 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 if remaining >= 10:
                     probe = await self._bilibili_probe(handle, target_hash, remaining)
                     for account in probe.get("accounts") or []:
+                        up_name = str(account.get("name") or "")
+                        # B 站「搜用户」对搜不到的名字也会回一串相关号：537b 搜
+                        # shenhuyan671797 回了「zhu回来了」「freetadey」，22d8 搜
+                        # thaiwang 回了「Banbi扁哥」「TUCvintage」。这些跟这张图没有
+                        # 任何关系，名字对不上一律不列；核到图的走下面的 hit。
+                        if not (identity.name_matches(handle, up_name)
+                                or identity.name_matches(up_name, handle)):
+                            continue
                         accounts.append(
                             {
                                 **platforms.from_handle(
@@ -4392,13 +4501,15 @@ class ImageSearcherPlugin(MaiBotPlugin):
         await self._send_forward(task, self._more_limit(), replay=True, target=current)
         return True, "已重发上次结果", 2
 
-    async def _plain_task(self, current: str, user_id: str, wanted: str) -> tuple[bool, str, int]:
-        """把某一单的结果改发成一条普通图文消息。
+    async def _plain_task(
+        self, current: str, user_id: str, wanted: str, *, mode: str = "text"
+    ) -> tuple[bool, str, int]:
+        """把某一单的结果按 ``mode`` 重发一次：text / image / forward。
 
         用途是合并转发卡片偶发不被客户端渲染时的退路：卡片已经发出去了、服务端也存着，
-        但群里看不见，用户补一句「直发」就能拿到同一份结论（文字 + 最多三张关键图）。
-        跟「更多」一样：带编号找指定单，不带编号找本会话最近一单；找不到时裸指令静静
-        返回，交给正常聊天。
+        但群里看不见，补一句「直发」拿到一条普通图文，「图」拿到一张长图，「转发」
+        再把合并转发原样发一遍。跟「更多」一样：带编号找指定单，不带编号找本会话
+        最近一单；找不到时裸指令静静返回，交给正常聊天。
         """
         if self._tasks is None:
             return False, "插件尚未初始化", 0
@@ -4418,11 +4529,19 @@ class ImageSearcherPlugin(MaiBotPlugin):
             task = self._latest_task(current, user_id)
             if task is None or task.status != "done" or task.outcome is None:
                 return False, "", 0
+        kind = (mode or "text").strip().lower()
+        if kind == "forward":
+            # 合并转发不走 _ensure_image 那一套补图流程，交给 _send_forward 自己算。
+            await self._send_forward(task, self._more_limit(), replay=False, target=current, mode="forward")
+            return True, "已按合并转发重发结果", 2
         # 磁盘恢复的老任务没有配图，补一次再发，否则只有文字。
         await self._ensure_image(task)
         await self._ensure_engine_images(task, limit=self._more_limit(), whole=False)
+        if kind == "image":
+            await self._send_result_image(task, current, reason="直发")
+            return True, "已按长图重发结果", 2
         await self._send_first_reply(task, current, reason="直发")
-        return True, "已直发结果", 2
+        return True, "已按文字重发结果", 2
 
     def _eta_text(self) -> str:
         """给用户看的耗时提示。
@@ -4499,7 +4618,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         """
         if item is None or item.status != "match":
             return False
-        if (item.handle or "").strip():
+        if handles.own_handle(item):
             return False
         if not is_index_site(item.url or "", item.platform or ""):
             return False
@@ -4507,6 +4626,62 @@ class ImageSearcherPlugin(MaiBotPlugin):
         item.downgrade = "index"
         item.note = "插画索引站：这页上确实有这张图，但它是索引页，站点没标来源"
         return True
+
+    async def _order_same_image_x_posts(self, ordered: list[Candidate]) -> None:
+        """同图多号：X 上多个号发过同一张图时，按发帖时间把最早那条标出来。
+
+        「下载原图再自己发一遍」的搬运帖在 fxtwitter 里和原创帖完全一样
+        （reposted_by 是 null），接口上唯一能分先后的是 created_at。只对指纹
+        真对得上（status == "match"）且落在具体帖子页上的 X 候选做，至少要有
+        两个不同账号；拿不到时间的照旧，不改判定。
+        """
+        posts = [
+            item
+            for item in ordered
+            if item.status == "match" and self._is_x_post(item)
+        ]
+        handles = {
+            str(item.handle or "").strip().lstrip("@").lower() for item in posts
+        }
+        handles.discard("")
+        if len(handles) < 2:
+            return
+
+        async def stamp_of(item: Candidate) -> Any:
+            try:
+                tweet = await self._fetch_tweet(item.url)
+            except Exception:  # noqa: BLE001 - 拉不到时间就当没这回事
+                return None
+            return fxtwitter.parse_created_at(getattr(tweet, "created_at", ""))
+
+        stamps = await asyncio.gather(
+            *(stamp_of(item) for item in posts), return_exceptions=True
+        )
+        known: list[tuple[Candidate, Any]] = []
+        for item, stamp in zip(posts, stamps):
+            if isinstance(stamp, BaseException) or stamp is None:
+                continue
+            known.append((item, stamp))
+        if len({stamp for _, stamp in known}) < 2:
+            return
+        first_item, first_stamp = min(known, key=lambda pair: pair[1])
+        first_handle = str(first_item.handle or "").strip().lstrip("@")
+        for item, stamp in known:
+            item.posted_at = stamp.strftime("%Y-%m-%d %H:%M UTC")
+            if stamp == first_stamp:
+                item.earliest = True
+                item.note = f"{item.note}；同图多号里最早发布（{item.posted_at}）"
+                continue
+            days = (stamp - first_stamp).total_seconds() / 86400
+            item.note = (
+                f"{item.note}；比 @{first_handle} 晚 {days:.1f} 天（{item.posted_at}），疑似重发"
+            )
+        self._vlog(
+            "同图多号：%s 条帖子比了发帖时间，最早的是 @%s（%s）",
+            len(known),
+            first_handle,
+            first_item.posted_at,
+        )
 
     @staticmethod
     def _pick_best(ordered: list[Candidate], prefer_pixiv: bool = False) -> Candidate | None:
@@ -4570,6 +4745,8 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 key=lambda item: (
                     item.distance if item.distance is not None else 999,
                     0 if ImageSearcherPlugin._is_x_post(item) else 1,
+                    # 同图多号时按发帖时间排过：都是同一张图，取最早那条。
+                    0 if getattr(item, "earliest", False) else 1,
                 ),
             )
         return max(matches, key=lambda item: item.similarity or 0)
@@ -5672,7 +5849,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         """这条结论是不是「别人转发的页面」：落点是搬运站/社区站且没给出账号。"""
         if item is None:
             return False
-        if (item.handle or "").strip():
+        if handles.own_handle(item):
             return False
         return is_repost_site(item.url or "", item.platform or "")
 
@@ -6538,6 +6715,13 @@ class ImageSearcherPlugin(MaiBotPlugin):
             # 这里回一句「没读出账号」把它丢了，最后报未找到，而正确答案就是她。
             # 所以留下来交给微博反查，核不核得上是那一步的事。
             names = [name for name in handles.at_names([raw], limit=2) if handles.has_cjk(name)]
+            if not names:
+                # 没有 @ 的中文署名（``By绝世愚人``）同样是唯一线索：旧流程在这里
+                # 回一句「没读出账号」就丢掉了，用户明明看到图上有水印
+                # （s-20261222-1555）。
+                credit = handles.credit_name(raw)
+                if credit:
+                    names = [credit]
             if not names:
                 self._vlog("重读水印%s：文字=%s，没读出账号", where, raw or "-")
                 return False
@@ -7482,6 +7666,27 @@ class ImageSearcherPlugin(MaiBotPlugin):
     _REPOST_AUTHOR_LIMIT = 2
     _REPOST_AUTHOR_BUDGET = 90.0
 
+    @staticmethod
+    def _repost_scan_note(info: dict[str, Any]) -> str:
+        """翻号池的结果要说清「没翻成」和「翻过没有」的区别。
+
+        e92a 那单日志里写着「翻 @youtiao99 的带图帖子失败：HTTP 404」
+        「翻 X 搜索失败：from:youtiao99 filter:images：HTTP 503」，结果 trace
+        写成「翻过 2 个候选号，谁都没发这张」——把接口报错说成了否定结论。
+        用户据此会以为「这些号都查过了、确实没有」，其实一次都没查成。
+        """
+        scanned = [str(item) for item in (info.get("scanned") or []) if str(item)]
+        failed = [str(item) for item in (info.get("failed") or []) if str(item)]
+        if failed and len(failed) >= len(scanned):
+            names = "、".join(f"@{item}" for item in failed[:3])
+            return f"翻了 {len(scanned)} 个号，接口全都报错（{names}），这次没查成"
+        if failed:
+            ok = [item for item in scanned if item not in failed]
+            bad = "、".join(f"@{item}" for item in failed[:3])
+            good = "、".join(f"@{item}" for item in ok[:3]) or "其余几个号"
+            return f"翻了 {len(scanned)} 个号：{bad} 没翻成（接口报错），{good} 里没有这张"
+        return f"翻了 {len(scanned)} 个号，谁都没发这张"
+
     def _repost_x_handles(self, ordered: list[Candidate], best: Candidate | None) -> list[str]:
         """候选里出现过的 X 号，按出现顺序去重——不要求那条帖子本身就是这张图。
 
@@ -7490,7 +7695,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
         这种「图不对、人可能是」的号，正式结论用不上，但翻一遍它的带图帖很便宜。
         """
         seen: set[str] = set()
-        blocked = (best.handle or "").strip().lstrip("@").lower() if best is not None else ""
+        # 只排除「落点自己那个号」（已经确认是本人，翻它白花预算）。搬运页标题里
+        # 的署名恰恰是该翻的那一个：reddit 那单的 @heyymimimi 写在标题括号里，
+        # 旧代码把它当 blocked 排除掉，正好把唯一能通向本人的号挡在门外。
+        blocked = handles.own_handle(best).strip().lstrip("@").lower() if best is not None else ""
         found: list[str] = []
         # 列表页挖出来的那篇帖子，页面自己标着 X 号的，先拿它去翻——这比「同批候选
         # 里谁可能是」硬得多。挖到帖子就把账号丢掉，等于白挖一层。
@@ -7585,6 +7793,12 @@ class ImageSearcherPlugin(MaiBotPlugin):
             if item is None or any(item is seen for seen in found):
                 continue
             if item.status not in {"match", "suspect", "vision"}:
+                continue
+            # 论坛／社区帖的标题不是人名，网店商品页更不是：s-20261222-1551 的 NGA
+            # 求助帖（「求这张图出处！ NGA玩家社区」）被当成作者，搜出假号 @NGANGANGA。
+            if is_shop_site(
+                str(item.url or ""), str(item.platform or "")
+            ) or is_forum_page(str(item.url or ""), str(item.platform or "")):
                 continue
             if self._is_x(item):
                 continue
@@ -8490,6 +8704,11 @@ class ImageSearcherPlugin(MaiBotPlugin):
         # 「Lingerie」当作者，X 上那个 1.5 万粉的号纯属同名，顺着它查了半天。
         if is_shop_site(item.url or "", item.platform or ""):
             return False
+        # 论坛／社区帖的标题是帖子标题，不是人名（s-20261217-2044：NGA 帖标题开头的
+        # 板块名「安达与岛村氵」被拿去 Facebook／B 站搜人，OurPlay 的帖子标题也被
+        # 当成作者名）。同一条口径见 extract.is_forum_page。
+        if is_forum_page(item.url or "", item.platform or ""):
+            return False
         if item.distance is None:
             # 量不出距离的只有视觉挑中过的才算：SauceNAO 那些「相似度 44%」的
             # 插画页跟这张图没关系，19ab 就从那儿抽出过 deviantart 的 girlmachine。
@@ -8654,6 +8873,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
             value = str((vision or {}).get(key) or "").strip().lstrip("@＠").strip()
             if value:
                 names.add(value.lower())
+                credit = handles.credit_name(value)
+                if credit:
+                    names.add(credit.lower())
         return names
 
     def _with_watermark_names(
@@ -8692,6 +8914,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
             # 站名不是人名：水印「MasterFap.net」拿去各平台搜名字，搜回来的是
             # Patreon、TikTok 上一堆不相干的号（s-20261130-1235-4309）。
             if looks_like_domain(extra):
+                continue
+            # 漫画对话框整句被抄成水印（s-20261217-2044 的「你就给我 艾草
+            # 再跟我说 说这几个字」）：那是台词不是名字，别拿去各平台搜人。
+            if handles.looks_like_sentence(extra):
                 continue
             result.insert(0, extra)
             seen.add(extra.lower())
@@ -8998,6 +9224,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
                 for handle in vision.handles_from_watermark(text, limit=2):
                     if handle not in names:
                         names.append(handle)
+                credit = handles.credit_name(text)
+                if credit and credit not in names:
+                    names.append(credit)
         # 标题里只写着名字、没写「微博」时，这个名字一样值得去微博搜一次。
         # c077（s-20261122-2219-c077）的图只落在 hotgirlpix / misskon 这类图集站，
         # 页面一个社媒账号都不挂；标题里明明写着「小仓千代w」，旧逻辑只拿它去 X
@@ -9008,7 +9237,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         # 已经知道了，再搜一遍只是白花三十秒。
         by_title: list[str] = []
         posed_account = bool(
-            best is not None and best.status == "match" and (best.handle or "").strip()
+            best is not None and best.status == "match" and handles.own_handle(best)
         )
         allow_by_name = bool(getattr(section, "by_name", True)) and not posed_account and (
             best is None
@@ -9896,7 +10125,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         handle = str(info.get("handle") or "").strip().lstrip("@")
         if not handle:
             return best
-        if best is not None and (best.handle or "").strip() and best.status == "match":
+        if best is not None and handles.own_handle(best) and best.status == "match":
             return best
         # 水印是「那张图上的」，只有当这张图确实出现在那个页面上（指纹命中）时才算
         # 作者证据。只是「疑似同一个人」的候选不行：s-20261117-0741-4631 拿一条距离
@@ -10078,6 +10307,9 @@ class ImageSearcherPlugin(MaiBotPlugin):
         是邮箱或域名，直接放弃这个名字。
         """
         text = str(name or "").strip()
+        credit = handles.credit_name(text)
+        if credit:
+            return credit
         if "@" not in text:
             return text
         tail = text.rsplit("@", 1)[-1].strip()
@@ -10094,6 +10326,10 @@ class ImageSearcherPlugin(MaiBotPlugin):
         if is_site_name(text, urls):
             return False
         if _SITE_BOILERPLATE_NAME_RE.match(text):
+            return False
+        # 一整句台词／字幕不是名字（s-20261217-2044 的漫画对话框文字被当成水印
+        # 拿去微博、按名字找号与 B 站反查，白花了三次检索）。
+        if handles.looks_like_sentence(text):
             return False
         if handles.has_cjk(text):
             return True
@@ -11695,6 +11931,7 @@ class ImageSearcherPlugin(MaiBotPlugin):
         *,
         replay: bool = False,
         target: str = "",
+        mode: str = "",
     ) -> None:
         if self._tasks is None or not task.stream_id:
             return
@@ -11705,11 +11942,19 @@ class ImageSearcherPlugin(MaiBotPlugin):
         await self._ensure_engine_images(task, limit=limit, whole=replay)
         section = self.config.plugin
         outcome = task.outcome
-        if not replay and section.plain_first_reply:
-            # 开关打开：首次结果换成一条普通图文消息。合并转发卡片偶发拿不到新的
-            # real_seq，客户端会整条不画；普通消息不受这个影响。
-            await self._send_first_reply(task, where)
-            return
+        if not replay:
+            # mode 是「这一次强制用哪种」：群里发「直发」「图」「转发」时各自点名。
+            # 没点名就听配置的 first_result_mode。
+            kind = (mode or self._first_result_mode()).strip().lower()
+            if kind == "image":
+                # 合并转发卡片偶发整条不画（群里只剩 [聊天记录] 空壳），
+                # 把结论本身画成一张图发，绕开文字侧所有坑。
+                await self._send_result_image(task, where)
+                return
+            if kind == "text":
+                # 一条普通图文消息：文字结论在前，最多跟三张关键图。
+                await self._send_first_reply(task, where)
+                return
 
         if replay:
             if outcome is not None:
@@ -11807,6 +12052,64 @@ class ImageSearcherPlugin(MaiBotPlugin):
             fallback = await self.ctx.send.text(text, where)
             if not _send_ok(fallback):
                 self.ctx.logger.warning("转发退路也失败：task=%s 文本长度=%s", task.task_id, len(text))
+
+    async def _send_result_image(self, task: SearchTask, where: str, *, reason: str = "首次") -> bool:
+        """把结果画成一张长图发出去，后面跟最多三张关键图。
+
+        为什么绕这一圈：合并转发卡片在群里偶发整条不画（客户端只剩一个
+        [聊天记录] 空壳，宿主拿到的还是一个成功 bool），文字侧的命令又救不回来。
+        图片消息没这个毛病，所以把结论本身也变成图片。
+
+        渲染失败（服务器上没有中文字体、Pillow 缺失）时退回文字那条路，
+        绝不发一张全是方块的图。
+        """
+        section = self.config.plugin
+        text, images = formatting.build_first_reply(
+            task,
+            command=COMMAND,
+            header_name=section.nickname or COMMAND,
+            ttl_minutes=section.task_ttl_minutes,
+            max_images=self._MAX_FIRST_IMAGES,
+        )
+        card = await asyncio.to_thread(render.render_card, text)
+        if not card:
+            self.ctx.logger.warning("结果长图渲染失败（多半是没装中文字体），退回文字：task=%s", task.task_id)
+            await self._send_first_reply(task, where, reason=reason)
+            return False
+
+        # content 必须是 base64 字符串：宿主的 send.hybrid 会用 str(content) 原样塞进
+        # binary_data_base64，直接给 bytes 会得到 "b'\\xff\\xd8…'" 这种废串，图片段失效、
+        # 整条返回 False（12-10 13:18 那次「成功=False」就是这么来的）。
+        encoded = base64.b64encode(card).decode()
+        segments: list[dict] = [{"type": "image", "content": encoded}]
+        segments.extend({"type": "image", "content": image} for image in images)
+        sent: Any = None
+        try:
+            sent = await self.ctx.send.hybrid(segments, where)
+        except Exception as error:  # noqa: BLE001 - 图片发送失败就退回文字
+            self.ctx.logger.warning("结果长图发送失败，退回文字：%s", error)
+            sent = None
+        ok = _send_ok(sent)
+        self._vlog(
+            "结果长图已发送：task=%s 场景=%s 发往=%s 长图=%s图 附=%s张 文字=%s字 返回类型=%s 成功=%s",
+            task.task_id,
+            reason,
+            where,
+            "有" if card else "无",
+            len(images),
+            len(text),
+            type(sent).__name__,
+            ok,
+        )
+        if not ok:
+            self.ctx.logger.warning(
+                "结果长图发送失败（返回 %r），退回文字：task=%s 长图=%s字节",
+                sent,
+                task.task_id,
+                len(card or b""),
+            )
+            await self._send_first_reply(task, where, reason=reason)
+        return ok
 
     async def _send_first_reply(self, task: SearchTask, where: str, *, reason: str = "首次") -> None:
         """一条普通图文消息：文字结论在前，最多跟三张关键图。
@@ -12135,10 +12438,22 @@ class ImageSearcherPlugin(MaiBotPlugin):
 
         if head in {"直发", "单条", "文字"}:
             # 卡片偶发不渲染时的手动退路：把这次结果换成一条普通图文消息重发。
-            # 跟「更多」一样支持带任务编号，群里同时有好几单时靠编号定位。
+            # 带编号可定位某一单，不带编号取本会话最近一单。
             parts = arg.split(maxsplit=1)
             wanted = parts[1].strip() if len(parts) > 1 else ""
-            return await self._plain_task(current, user_id, wanted)
+            return await self._plain_task(current, user_id, wanted, mode="text")
+
+        if head in {"图", "图片", "长图"}:
+            # 把结果画成一张长图重发：卡片不画、图文又被限流时的第二道退路。
+            parts = arg.split(maxsplit=1)
+            wanted = parts[1].strip() if len(parts) > 1 else ""
+            return await self._plain_task(current, user_id, wanted, mode="image")
+
+        if head in {"转发", "卡片", "合并转发"}:
+            # 按首发格式的合并转发再发一遍，方便和「图」「直发」对照着看。
+            parts = arg.split(maxsplit=1)
+            wanted = parts[1].strip() if len(parts) > 1 else ""
+            return await self._plain_task(current, user_id, wanted, mode="forward")
 
         if arg in {"状态", "status"}:
             if self._tasks is not None:

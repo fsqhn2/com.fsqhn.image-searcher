@@ -380,6 +380,16 @@ _FORUM_HOSTS = (
     "ptt.cc",
     "reddit.com",
     "namu.wiki",
+    # 游戏社区／问答帖的标题同样只是帖子标题：s-20261217-2044 的 best 标题是
+    # 「你知道吗安吉拉太好用了,边狱巴士公司玩家社区-OurPlay星球」，把整句当名字；
+    # 同批 NGA 帖的「安达与岛村氵」还被当成作者去 Facebook 搜出一个假主页。
+    "bbs.nga.cn",
+    "ngabbs.com",
+    "ourplay.net",
+    "zhihu.com",
+    # 233乐园的游戏社区帖（s-20261222-1551 的《战舰世界》吐槽帖）：标题只是帖子标题，
+    # 整句拿去 X 找号只会搜回同名号，同一条口径也进 gallery.REPOST_HOSTS。
+    "233leyuan.com",
 )
 
 # 已经停服关站的站点：落在这上面的候选不该当结论，用户点开只会看到空白页。
@@ -403,8 +413,13 @@ def dead_site(url: str = "", source: str = "") -> str:
 # （如果有）只在正文或回帖里。把它当出处发出去，用户点进去看到的是「有人知道吗」。
 # 实测 2026-11-11 那单距离 0 命中司机社「有没有大佬知道这个远旅的动图出自哪里-
 # 求出处」，被当成结论回了群，而正确答案是 pixiv 上一个画师的 GIF。
+# 「求大佬整理 XX 最新合集」是同一个模子：s-20261210-1535-8468d88d7faf 的 best 是
+# moezone 的「求大佬整理悠宝三岁最新合集」，距离 2，被当成出处发进群——那页其实是
+# 别人在求「悠宝三岁」的合集，图只是求帖配的示意图。求资源/求合集类必须一起认。
 _REQUEST_POST_RE = re.compile(
     r"求出处|求原图|求这张图|求此图|求出处帖|"
+    r"求\s*(?:大佬|大神|好心人|各位|人)?\s*(?:帮忙|帮)?\s*(?:整理|分享|发布|打包|补档)|"
+    r"求\s*(?:合集|全套|资源|图包|原图包|全部)|"
     r"有没有(?:大佬|人|大神)?知道|有人知道这|这是哪[部个里]|出自哪|"
     r"who is (?:this|she)|where(?:'s| is) this from|what anime",
     re.I,
@@ -437,14 +452,20 @@ def is_forum_page(url: str = "", source: str = "") -> bool:
 # `/page/N` 不算列表页信号：文章和图集自己也分页（`…/p/slug/page/2`、
 # `…/en/article/27949/page/3/`），那只是同一篇的第二页。实测 c077 那单真正那篇
 # 帖子因为带 `/page/2` 被降成「列表页」，接着挖层还从它挖到了站点合集页。
+# 站内搜索结果页同样要认：s-20261210-1404-946e5b 那单 best 落在
+# `joyreactor.com/search/bbw big tits/20`（搜「bbw big tits」的第 20 页），距离 2
+# 只是那一页上某张缩略图，被当成「找到了」发进群。`search` 路径段和聚合站的招牌
+# 标题（「… - pictures, memes and posts on JoyReactor」）原来都不在判定里。
 _LISTING_PATH_RE = re.compile(
     r"/(?:tag|tags|category|categories|label|labels|archive|archives|topic|topics"
-    r"|collection|collections|series)(?:/|$)",
+    r"|collection|collections|series|search|searching|results)(?:/|$)",
     re.I,
 )
 _LISTING_QUERY_RE = re.compile(r"(?:^|&)(?:s|tag|cat|category|label|q)=", re.I)
 _LISTING_TITLE_RE = re.compile(
-    r"\barchives?\b|^\s*tag\s*[:：]|\bpage\s*\d+\s*$|\bpage\s*\d+\s+of\s+\d+", re.I
+    r"\barchives?\b|^\s*tag\s*[:：]|\bpage\s*\d+\s*$|\bpage\s*\d+\s+of\s+\d+"
+    r"|\bpictures?,\s*memes and posts on\b",
+    re.I,
 )
 
 

@@ -1,19 +1,19 @@
 # AGENTS.md — com.fsqhn.image-searcher
 
-MaiBot 插件：群里发图反查原始出处与社交账号。四家以图搜图并行，候选逐张比 dHash，只有同一张图才给账号。本文件只留地图、命令、判断标准和硬规则；机制细节、平台事实、81 条坑与排障顺序在 [docs/agent-notes.md](docs/agent-notes.md)，逐单记录在 [docs/cases.md](docs/cases.md)。
+MaiBot 插件：群里发图反查原始出处与社交账号。五家以图搜图并行，候选逐张比 dHash，只有同一张图才给账号。本文件只留地图、命令、判断标准和硬规则；机制细节、平台事实、133 条坑与排障顺序在 [docs/agent-notes.md](docs/agent-notes.md)，逐单记录在 [docs/cases.md](docs/cases.md)。
 
 ## 地图
 
 | 位置 | 职责 |
 |---|---|
 | `plugin.py` | 生命周期、取图、编排、`@Tool` / `@Command` / 钩子 |
-| `core/engines.py` | 四引擎适配、候选验证、`ENGINES_VERSION` |
+| `core/engines.py` | 五引擎适配、候选验证、`ENGINES_VERSION` |
 | `core/hashing.py` | dHash 指纹、`prepare_upload` 压图 |
 | `core/extract.py` · `core/handles.py` | 平台与账号归一、X 页面类型；从标题和水印抽名字、变体匹配 |
 | `core/vision.py` | 拼图复核、水印两步读、降级判定 |
 | `core/grok.py` · `core/identity.py` | Grok 检索与排序；微博 UID/昵称、按名字跨平台找号 |
-| `core/formatting.py` | 转发节点、文案、miss 布局、trace |
-| `tests/` | 1277 项 unittest |
+| `core/formatting.py` · `core/render.py` | 转发节点、文案、miss 布局、trace；首发 /「图」的长图渲染 |
+| `tests/` | 1359 项 unittest |
 
 ## 主干
 
@@ -23,7 +23,7 @@ flowchart TD
     B --> C["_run_task → _search"]
     C --> D{"按图缓存命中"}
     D -->|是| Z["build_result_forwards"]
-    D -->|否| E["四引擎并行 → _sauce_route → _verify"]
+    D -->|否| E["五引擎并行 → _sauce_route → _verify"]
     E --> F["_rank → 视觉复核 + Grok 并行"]
     F --> G["水印／署名／微博／付费页反查"]
     G --> Z

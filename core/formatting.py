@@ -183,7 +183,7 @@ def _identity_lines(candidate: Candidate, *, detail: bool = True) -> list[str]:
     if dead:
         # 站点已经关站，链接点开只会是空的（半次元 2023-07 停服）。
         label = f"{label}（{dead}已关站，这条打不开）"
-    if not dead and not (candidate.handle or "").strip() and gallery.is_repost_site(
+    if not dead and not handles.own_handle(candidate) and gallery.is_repost_site(
         candidate.url, candidate.platform
     ):
         # 图集站/搬运页不是作者主页，光写「平台：galleryepic.com」会让人以为图就发在那儿
@@ -210,7 +210,7 @@ def _identity_lines(candidate: Candidate, *, detail: bool = True) -> list[str]:
             # 名字是站方标注的模特名，不是作者本人的账号名，得说明白。
             lines.append(f"👤 名字：{name}（图集站标注的模特名）")
             lines.append(f"📦 套图：{extra}")
-        elif name != candidate.name.strip() and not (candidate.handle or "").strip():
+        elif name != candidate.name.strip() and not handles.own_handle(candidate):
             lines.append(f"👤 名字：{name}（图集站标注的模特名）")
         else:
             # 论坛帖的「名字」其实是帖子标题，写清楚，免得当成作者名。
@@ -430,6 +430,9 @@ def _title_author_lines(outcome: SearchOutcome, *, detail: bool = False) -> list
     if status == "named" and handle:
         display = str(info.get("x_name") or "").strip()
         who = f"（显示名「{display}」）" if display else ""
+        if (outcome.paywall or {}).get("post"):
+            # 首屏「人已经对上了」那行已经把人和那一期说清楚了，这里只补账号链接。
+            return [f"🔗 X 账号：https://x.com/{handle}{who}"]
         lines = [
             f"🔗 {_author_split_text(info)}；在 X 上对得上 @{handle}{who}：https://x.com/{handle}",
             "她最近的带图帖里没翻到这张，可能发得更早或被删——点开自己核一下。",
@@ -694,12 +697,40 @@ def _name_hunt_lines(outcome: SearchOutcome) -> list[str]:
     return lines
 
 
+def _account_text(item: dict) -> str:
+    """一个其它平台账号怎么写成一行：``B站 zhu回来了 · 1.2 万粉 · 没核到这张图（url）``。
+
+    没核过图的号一律标明，别让人以为「listed」等于「确认了」。
+    """
+    platform = str(item.get("platform") or "").strip()
+    handle = str(item.get("handle") or "").strip()
+    name = str(item.get("name") or "").strip()
+    followers = int(item.get("followers") or 0)
+    detail: list[str] = []
+    if name:
+        detail.append(name)
+    elif handle.isdigit():
+        detail.append(f"UID {handle}")
+    else:
+        detail.append(f"@{handle.lstrip('@')}")
+    if followers:
+        detail.append(f"{_fans_text(followers)}粉")
+    detail.append("图对上了" if item.get("verified") else "没核到这张图")
+    text = f"{platform} {' · '.join(detail)}".strip()
+    url = str(item.get("url") or "").strip()
+    return f"{text}（{url}）" if url else text
+
+
 def _other_accounts_lines(outcome: SearchOutcome) -> list[str]:
     """候选 URL 里写明的其它平台账号：核到图的一条，核不上的列号。
 
     X 之外能核图的只有 B 站（投稿封面）和有登录 cookie 的微博，TikTok / IG 没有
     可用的公开封面（oembed 只回 iframe）。所以这些号大多数时候是「账号对得上」
     而不是「图对上了」，文案必须写清这一点，否则用户会以为已经确认过了。
+
+    两类来源分两句写：候选页面 URL 里自己带的号，和拿结论的 X handle 去别的平台
+    按名字搜回来的号。后者是搜索匹配，不是页面上写明的归属，混在一句里会给人「这
+    张图也发在这些号上」的错觉。
     """
     info = outcome.other_accounts or {}
     hit = info.get("hit") or {}
@@ -727,31 +758,20 @@ def _other_accounts_lines(outcome: SearchOutcome) -> list[str]:
     ]
     if not rows:
         return lines
-    parts: list[str] = []
-    for item in rows[:5]:
-        platform = str(item.get("platform") or "").strip()
-        handle = str(item.get("handle") or "").strip()
-        name = str(item.get("name") or "").strip()
-        followers = int(item.get("followers") or 0)
-        detail: list[str] = []
-        if name:
-            detail.append(name)
-        elif handle.isdigit():
-            detail.append(f"UID {handle}")
-        else:
-            detail.append(f"@{handle.lstrip('@')}")
-        if followers:
-            detail.append(f"{_fans_text(followers)}粉")
-        if item.get("verified"):
-            detail.append("图对上了")
-        elif item.get("checked"):
-            detail.append("没核到这张图")
-        text = f"{platform} {' · '.join(detail)}".strip()
-        url = str(item.get("url") or "").strip()
-        parts.append(f"{text}（{url}）" if url else text)
-    lines.append("🌐 候选里写着这些平台账号：" + " / ".join(parts))
+    from_page = [item for item in rows if not str(item.get("source") or "").startswith("按 X @")]
+    by_name = [item for item in rows if str(item.get("source") or "").startswith("按 X @")]
+    if from_page:
+        lines.append(
+            "🌐 候选页面上写着这些平台账号："
+            + " / ".join(_account_text(item) for item in from_page[:5])
+        )
+    if by_name:
+        lines.append(
+            "🌐 拿 X 那个号去同名搜到的（只是同名，不一定是这张图的出处）："
+            + " / ".join(_account_text(item) for item in by_name[:5])
+        )
     lines.append(
-        "这些只是账号线索：TikTok / Instagram 没有公开的图可核，B 站和微博没核到图之前不改结论。"
+        "这些只是账号线索：标着「没核到这张图」的号没有一张图对得上，别当结论。"
     )
     return lines
 
@@ -1014,6 +1034,38 @@ def _downgraded_pick_line(outcome: SearchOutcome) -> str:
     return f"👉 {reason}（{where}{gap}）\n{pick.url}"
 
 
+def _author_known_line(outcome: SearchOutcome) -> str:
+    """降级成「搬运页」时，如果作者其实已经能认定，把人和那一期摆出来。
+
+    b0f7 那单：reddit 那条是转载，标题署名「Mi Mi Mi (@heyymimimi)」，X 上对上
+    @heyymimimi（显示名 Mi Mi Mi），她 Patreon 2026-09-20 发过「soppo ❤️」。
+    人其实已经找到，图只是没在公开渠道出现；可首屏只有一句「未找到可靠出处」，
+    看着像什么都没查到。「这页不是原帖」和「不知道是谁」是两件事。
+    """
+    best = outcome.best
+    if best is None or downgrade_kind(best) != "repost":
+        return ""
+    info = outcome.title_author or {}
+    paywall = outcome.paywall or {}
+    post = paywall.get("post") or {}
+    handle = str(info.get("handle") or paywall.get("handle") or "").strip().lstrip("@")
+    if not handle:
+        return ""
+    named = str(info.get("status") or "") in {"named", "hit"}
+    if not named and not post.get("url"):
+        return ""
+    who = f"@{handle}"
+    name = str(info.get("x_name") or "").strip()
+    if name:
+        who += f"（{name}）"
+    if post.get("url"):
+        return (
+            f"👤 人已经对上了：{who}。X 上没这张，上面那条是别人转的；"
+            "她发在哪儿见下面。"
+        )
+    return f"👤 人已经对上了：{who}（标题署名对得上这个号），只是她自己的帖子里没翻到这张。"
+
+
 def _vision_downgrade_line(outcome: SearchOutcome, vision: dict | None) -> str:
     """视觉挑中又被降级时的那句说明。
 
@@ -1121,6 +1173,10 @@ def _vision_watermark_line(outcome: SearchOutcome) -> str:
             f"这张图就在它自己的帖子里{gap}{tail}"
         )
     text = str(vision.get("watermark") or "").strip()
+    if text and handles.looks_like_sentence(text):
+        # 漫画对话框、字幕这类整句是模型读图读到的台词，不是水印号：别摆到
+        # 首屏当线索（s-20261217-2044 的「你就给我 艾草 再跟我说 说这几个字」）。
+        text = ""
     conclusion = _conclusion_handle(outcome)
     if text and conclusion and _handle_key(text) == _handle_key(conclusion):
         # 水印读法跟已核实的结论是同一个号（最多差个下划线）：别再来一句
@@ -1587,6 +1643,9 @@ def _best_block_core(outcome: SearchOutcome, *, skip_grok: bool = False, detail:
         clue = _downgraded_pick_line(outcome)
         if clue:
             lines.append(clue)
+        author_line = _author_known_line(outcome)
+        if author_line:
+            lines.append(author_line)
         forum_line = _forum_thread_line(outcome)
         if forum_line:
             lines.append(forum_line)
@@ -2268,8 +2327,29 @@ def _miss_headline(outcome: SearchOutcome) -> str:
     return "\n".join(lines)
 
 
+def _vision_clue_line(item: Candidate, index: int) -> str:
+    """视觉复核挑中的一条线索：谁、在哪、距离多少。"""
+    where = item.platform or _host_of(item.url)
+    who = item.handle or item.name or _candidate_identity(item)
+    gap = (
+        f"指纹距离 {item.distance}，没过阈值"
+        if item.distance is not None
+        else "没算出指纹距离"
+    )
+    tag = f"[{where}] " if where else ""
+    line = f"{index}. {tag}{who or '（未识别）'}（{gap}）"
+    if item.url:
+        line += f"\n   {item.url}"
+    return line
+
+
 def _vision_miss_entry(outcome: SearchOutcome) -> tuple[str, Candidate | None]:
-    """没找到时视觉那一条：挑了哪张、给的理由、单图。"""
+    """没找到时视觉那一条：挑了哪几张、给的理由、单图。
+
+    挑中的候选要逐条摆出来（12-15 用户要求）：它判的是「同一个人」不是「同一张图」，
+    光写「挑了 3 条」用户看不到是哪 3 条、也没法点开对照。每条都标「视觉判断、
+    指纹没对上」，免得被当成原帖。
+    """
     vision = outcome.vision or {}
     checked = int(vision.get("checked") or 0)
     if not vision.get("ok"):
@@ -2279,7 +2359,12 @@ def _vision_miss_entry(outcome: SearchOutcome) -> tuple[str, Candidate | None]:
         return "", None
     picked = [str(url) for url in (vision.get("picked_images") or []) if url]
     by_image = {item.image_url: item for item in outcome.candidates if item.image_url}
-    pick = next((by_image[url] for url in picked if url in by_image), None)
+    picks: list[Candidate] = []
+    for url in picked:
+        item = by_image.get(url)
+        if item is not None and item not in picks:
+            picks.append(item)
+    pick = picks[0] if picks else None
     if pick is None:
         pick = next((item for item in outcome.candidates if downgrade_kind(item) == "vision"), None)
     if picked:
@@ -2290,6 +2375,10 @@ def _vision_miss_entry(outcome: SearchOutcome) -> tuple[str, Candidate | None]:
     reason = str(vision.get("reason") or "").strip()
     if reason:
         lines.append(f"它给的理由：{reason}（照着服装、发型判的，不一定准）")
+    if picks:
+        lines.append("它挑中的（视觉判断是同一个人，指纹没对上，只当线索、不算原帖）：")
+        for index, item in enumerate(picks[:3], start=1):
+            lines.append(_vision_clue_line(item, index))
     return "\n".join(lines), pick
 
 
@@ -2361,6 +2450,16 @@ def build_miss_nodes(
     first: list[dict] = [{"type": "text", "content": headline}]
     # 求助帖里读到的出处要摆在最前面：这是「再搜一次也搜不到」时最有用的东西。
     for line in _help_post_lines(outcome):
+        first.append({"type": "text", "content": line})
+    # 图上读到的水印在「没搜到」的首屏也要露出来：s-20261222-1555 的图右下角
+    # 明明写着 By绝世愚人，以前 miss 布局只拼了引擎和视觉复核，水印整段被吞掉，
+    # 用户只能问「不是有水印么」。
+    watermark = _vision_watermark_line(outcome)
+    if watermark:
+        first.append({"type": "text", "content": watermark})
+    for line in _weibo_lines(outcome):
+        first.append({"type": "text", "content": line})
+    for line in _name_hunt_lines(outcome):
         first.append({"type": "text", "content": line})
     ai_probability = _ai_probability_line(outcome.ai)
     if ai_probability:
@@ -2677,14 +2776,14 @@ def build_help(command: str, *, ttl_minutes: int = 15) -> str:
         [
             f"🔍 {name} 怎么用",
             "",
-            "· 发图直接搜：发一张图，约 1 分钟出结果（搜索结果以合并转发发出）",
+            "· 发图直接搜：发一张图，约 1 分钟出结果（首次按插件配置的方式发）",
             f"· 强制重搜：发图时带上「{name} 重搜」，跳过缓存重来一遍",
-            f"· 看全部候选：{name} 更多",
-            f"· 搜索结果没显示出来：{name} 直发，同样内容改发一条普通消息",
-            f"· 指定某一次：上面三个指令后面加任务编号，如 {name} 更多 s-20261127-1450-66af",
+            f"· 看全部候选：{name} 更多（合并转发，逐个引擎展开）",
+            f"· 换一种发法：{name} 图（画成长图）／{name} 直发（文字加图）／{name} 转发（合并转发消息）",
+            f"· 指定某一次：上面每条指令后面加任务编号，如 {name} 更多 s-20261127-1450-66af",
             f"· 核对推文：{name} xid 推文链接（要同时带图）",
             "",
-            f"结果默认保留 {keep}：「{name} 更多」和「{name} 直发」在这段时间内都能用。",
+            f"结果默认保留 {keep}：这段时间内「更多」「图」「直发」「转发」都能用。",
         ]
     )
 

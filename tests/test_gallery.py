@@ -129,6 +129,17 @@ class GallerySiteTest(unittest.TestCase):
         self.assertFalse(gallery.is_gallery_site("https://honkaihaven.com/gallery/1129766/"))
         self.assertFalse(gallery.is_repost_site("https://nothonkaihaven.com/gallery/1/"))
 
+    def test_joyreactor_is_a_repost_site(self) -> None:
+        """946e5b 落在 `joyreactor.com/search/bbw big tits/20`：图片聚合站的站内搜索页。
+
+        那一页每格都是网友贴的图，页面里没有作者；图片地址里的
+        `Dottyyidi-erotic-headless-…` 是投稿人 slug，不是原图作者。不归搬运站，
+        它就会被当成「找到了」发进群。
+        """
+        self.assertTrue(gallery.is_repost_site("https://joyreactor.com/search/bbw big tits/20"))
+        self.assertTrue(gallery.is_repost_site("https://img10.joyreactor.com/pics/post/x.jpeg"))
+        self.assertFalse(gallery.is_repost_site("https://notjoyreactor.com/post/1"))
+
     def test_forum_threads_are_recognized(self) -> None:
         """b62e／ecaa 只搜到 NGA：那类是讨论帖，答案常在回复里。"""
         self.assertTrue(gallery.is_forum_site("https://bbs.nga.cn/read.php?tid=47962202"))
@@ -189,6 +200,26 @@ class RepostSiteTest(unittest.TestCase):
         self.assertTrue(gallery.is_repost_site("https://tieba.baidu.com/p/123"))
         self.assertTrue(gallery.is_repost_site("https://www.reddit.com/r/cosplay/x"))
 
+    def test_game_community_and_qa_pages_count_as_repost(self):
+        """s-20261217-2044：OurPlay 玩家社区帖与知乎回答都是网友在贴图。"""
+        self.assertTrue(
+            gallery.is_repost_site("https://m.ourplay.net/planet/thread/626307", "m.ourplay.net")
+        )
+        self.assertTrue(
+            gallery.is_repost_site(
+                "https://www.zhihu.com/question/1966113839541097957/answer/1967876508438749290",
+                "zhihu.com",
+            )
+        )
+        self.assertFalse(gallery.is_repost_site("https://notourplay.net/planet/thread/1"))
+        # s-20261222-1551：233乐园的《战舰世界》吐槽帖只是配了张漫画梗图
+        self.assertTrue(
+            gallery.is_repost_site(
+                "https://www.233leyuan.com/post-detail/2121098286126825472", "233leyuan.com"
+            )
+        )
+        self.assertFalse(gallery.is_repost_site("https://not233leyuan.com/post-detail/1"))
+
     def test_gallery_hosts_also_count(self):
         self.assertTrue(gallery.is_repost_site("https://4play.to/koleksi/235/1847"))
 
@@ -197,6 +228,29 @@ class RepostSiteTest(unittest.TestCase):
         self.assertTrue(gallery.is_repost_site("https://galleryepic.com/en/cosplay/9768"))
         self.assertTrue(gallery.is_repost_site("https://cosplayrule34.com/us/post/102074"))
         self.assertFalse(gallery.is_gallery_site("https://galleryepic.com/en/cosplay/9768"))
+
+    def test_coser_album_farms_count_as_repost(self):
+        """e92a 那单：同一张图在六个中文 coser 图集站上都是 d=0。
+
+        这些站把整套餐图搬过来，标题是站方起的，正文里一个社媒外链都没有，
+        `/author/1`、`/model/<名字>` 这类「作者页」其实是站内发布者或分类。
+        不认成搬运站的话，参考区会一直显示「指纹一致」，看着像找到了好几个出处。
+        """
+        urls = (
+            "https://92cos.com/album/2088210999215882241",
+            "https://4kup.net/coser-2545/",
+            "https://www.nncos.com/17111.html",
+            "https://lc6.top/show.php?id=31097",
+            "https://vanlett.net/youmenzi",
+            "https://fulixiaxia.com/author/1",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertTrue(gallery.is_repost_site(url))
+        # 子域不算：不能让 `not92cos.com` 这类域名蹭上判定。
+        self.assertFalse(gallery.is_repost_site("https://not92cos.com/album/1"))
+        # hdleg 整站已经 404、域名挂着出售，故意没加。
+        self.assertFalse(gallery.is_repost_site("https://www.hdleg.com/model/x/"))
 
     def test_joke_roundups_count_as_repost(self):
         """s-20261111-2327-5138：命中游民星空一篇「囧图」日更合集。

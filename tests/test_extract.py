@@ -303,6 +303,18 @@ class PlatformTest(unittest.TestCase):
         self.assertFalse(extract.is_forum_page("https://x.com/NERUchi890/status/1"))
         self.assertFalse(extract.is_forum_page("https://galleryepic.com/a"))
         self.assertFalse(extract.is_forum_page(""))
+        # 12-17 20:44：OurPlay 帖子标题被当名字、NGA 帖的板块名被当作者、知乎回答同样
+        self.assertTrue(extract.is_forum_page("https://m.ourplay.net/planet/thread/626307"))
+        self.assertTrue(extract.is_forum_page("https://bbs.nga.cn/read.php?tid=47305007"))
+        self.assertTrue(
+            extract.is_forum_page(
+                "https://www.zhihu.com/question/1966113839541097957/answer/1967876508438749290"
+            )
+        )
+        # 12-22 15:51：233乐园《战舰世界》吐槽帖的漫画梗图被当成了出处
+        self.assertTrue(
+            extract.is_forum_page("https://www.233leyuan.com/post-detail/2121098286126825472")
+        )
 
     def test_listing_pages(self) -> None:
         """站点标签页不是帖子：c8e9 那单把 nudebird 的 /tag/bang-dream/ 当成了命中。"""
@@ -339,6 +351,17 @@ class PlatformTest(unittest.TestCase):
         )
         # 站点的合集页是列表，不是一篇帖子
         self.assertTrue(extract.listing_page_kind("https://www.hotgirlpix.com/collection/coser", ""))
+        # 站内搜索结果页也是列表：946e5b 的 best 就是 joyreactor 搜「bbw big tits」的第 20 页
+        self.assertTrue(
+            extract.listing_page_kind("https://joyreactor.com/search/bbw big tits/20", "")
+        )
+        # 聚合站的招牌标题也认，哪怕 URL 看着像一篇帖子
+        self.assertTrue(
+            extract.listing_page_kind(
+                "https://joyreactor.com/post/9564480",
+                "bbw big tits - pictures, memes and posts on JoyReactor",
+            )
+        )
         self.assertEqual(extract.listing_page_kind("", ""), "")
 
     def test_listing_entry_link(self) -> None:
@@ -415,6 +438,13 @@ class PlatformTest(unittest.TestCase):
             extract.is_request_post("有没有大佬知道这个远旅的动图出自哪里- 求出处- 司机社")
         )
         self.assertTrue(extract.is_request_post("求这个2D动画的出处- 求出处- 司机社"))
+        # 求资源／求合集是同一个模子：946e 那单距离 2 命中「求大佬整理悠宝三岁
+        # 最新合集」，被当成出处发了出去。
+        self.assertTrue(
+            extract.is_request_post("求大佬整理悠宝三岁最新合集- 咖啡馆- 萌の领域")
+        )
+        self.assertTrue(extract.is_request_post("求分享 小仓千代w 的合集"))
+        self.assertTrue(extract.is_request_post("求全套 某某某"))
         self.assertTrue(extract.is_request_post("这是哪部番的角色"))
         self.assertTrue(extract.is_request_post("Who is this? found on pinterest"))
         # 正常帖子不能被误杀：标题里带「求」不代表是求图帖。

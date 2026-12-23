@@ -35,6 +35,7 @@ from .extract import (
     rescue_image_url,
     x_page_kind,
 )
+from .handles import is_signature_only
 from .httpclient import (
     HttpError,
     ProxySpec,
@@ -130,7 +131,7 @@ SIGHTENGINE_ENDPOINT = "https://api.sightengine.com/1.0/check.json"
 
 # 引擎解析逻辑的版本号。改动结果解析、候选字段含义时把它加一，
 # 按图缓存会自动作废，不会把旧格式的结果当成新结果发出去。
-ENGINES_VERSION = "2026-11-03.1"
+ENGINES_VERSION = "2026-12-11.1"
 
 YANDEX_HOSTS = ("https://yandex.ru", "https://yandex.com.tr", "https://yandex.com")
 
@@ -188,6 +189,18 @@ class Candidate:
     # `_pick_best` 在真实帖子距离不比它差太多时优先选帖子：主页点进去看不到那张图，
     # 把它当结论等于让用户自己去翻。
     account_page: bool = False
+    # 这个账号是从标题署名里读出来的，不是这一页的主人。reddit 这类「别人在转发」
+    # 的站点，标题常写「Soppo cosplay by Mi Mi Mi (@heyymimimi)」——@heyymimimi 是
+    # 原作者，可页面是别人发的。下游一堆判断只看 handle 有没有值就当「结论已经落到
+    # 人身上」，于是反查整条链不跑、搬运页也不降级（s-20261208-2038-e152 就停在这：
+    # lens 在 reddit 上距离 0，署名被当成落点账号，标题作者反查和搬运站翻号全被挡掉，
+    # 结论停在 reddit 页上）。单独立一个字段，让「页面主人」和「署名」能分开判。
+    signature_handle: bool = False
+    # 同图多号：X 上几个号都发过同一张图（指纹都对得上）时，按 fxtwitter 的
+    # created_at 排先后。最早那条 earliest=True，所有查到的帖都写 posted_at；
+    # 晚的几条把「比 @最早 晚 N 天，疑似重发」追加进 note。老存档没有这两个字段。
+    posted_at: str = ""
+    earliest: bool = False
 
     def finalize(self) -> "Candidate":
         """补全平台与身份字段。"""
@@ -198,6 +211,12 @@ class Candidate:
         name, handle = extract_identity(self.url, self.title)
         self.name = self.name or name
         self.handle = self.handle or handle
+        # 标题里的署名不是页面主人。判站点用 URL 的主机名，不信 ``source``：
+        # 引擎给回来的 display 名常是「Reddit」（不带 .com），拿它比会漏。
+        if self.handle.strip() and is_signature_only(
+            f"{self.source or ''} {urlparse(self.url).netloc}"
+        ):
+            self.signature_handle = True
         return self
 
     @property
@@ -1527,3 +1546,116 @@ def verify_candidate(
         candidate.status = "mismatch"
         candidate.note = f"指纹不符（距离 {distance}）"
     return candidate
+
+
+# ---------------------------------------------------------------------------
+# IQDB
+# ---------------------------------------------------------------------------
+
+# IQDB：老牌二次元图库反查，索引 danbooru / gelbooru / konachan / yande.re / zerochan
+# 这一系 booru，免 key、无鉴权、返回 HTML。2026-12-11 实测：POST 表单字段名就是
+# `file`，单次 27~37 秒；真人图 16 条相似度最高只有 50%（全是噪声），插画才有效。
+# 它在这套插件里的位置是「照片路线里的插画兜底」——SauceNAO 没到 75% 时，这图其实
+# 可能只是插画，靠它把「当真人查」这条错路标出来。命中的链接全是 booru，按既有口径
+# 只当线索，不改路线判定（它对真人图也能给 50%，拿来切路线会把真人单带偏）。
+IQDB_URL = "https://iqdb.org/"
+_IQDB_BLOCK_RE = re.compile(r"<table\b[\s\S]*?</table>", re.I)
+_IQDB_SIM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*similarity", re.I)
+_IQDB_LINK_RE = re.compile(
+    r"<td[^>]*class=['\"]image['\"][^>]*>\s*<a\s+href=[\"']([^\"']+)[\"']", re.I
+)
+_IQDB_THUMB_RE = re.compile(r"<img\s+[^>]*src=['\"]([^'\"]+)['\"]", re.I)
+_IQDB_SITE_RE = re.compile(
+    r"class=['\"]service-icon['\"][^>]*>\s*([^<]{1,40}?)\s*</td>", re.I
+)
+_IQDB_TAGS_RE = re.compile(r"(?:title|alt)=[\"']([^\"']{1,200})[\"']", re.I)
+
+
+def parse_iqdb_results(page: str, *, min_similarity: float = 70.0) -> list[Candidate]:
+    """把 IQDB 的结果页拆成候选。
+
+    每个结果是独立的一张 `<table>`：`<td class='image'><a href=…>` 给原站链接，
+    `<td class='service-icon'>Zerochan</td>` 给站点名，`<td>50% similarity</td>`
+    给相似度。**「No relevant matches」和「Possible match」会同时出现**（实测同一页
+    1 个 No relevant + 4 个 Possible），所以空结果只能按「一条 similarity 都没解析到」
+    判，不能按那句话判——照那句判会把整块结果吞掉。
+    """
+    found: list[Candidate] = []
+    for block in _IQDB_BLOCK_RE.findall(page or ""):
+        sim = _IQDB_SIM_RE.search(block)
+        link = _IQDB_LINK_RE.search(block)
+        if not sim or not link:
+            continue
+        try:
+            similarity = float(sim.group(1))
+        except ValueError:
+            continue
+        if similarity < min_similarity:
+            continue
+        url = link.group(1).strip()
+        if url.startswith("//"):
+            url = "https:" + url
+        if not url.startswith(("http://", "https://")):
+            continue
+        thumb = _IQDB_THUMB_RE.search(block)
+        image = thumb.group(1).strip() if thumb else ""
+        if image.startswith("//"):
+            image = "https:" + image
+        elif image.startswith("/"):
+            image = "https://iqdb.org" + image
+        site = _IQDB_SITE_RE.search(block)
+        title = (site.group(1) if site else "").strip()
+        if not title:
+            tags = _IQDB_TAGS_RE.search(block)
+            title = (tags.group(1) if tags else "").strip()
+        found.append(
+            Candidate(
+                engine="iqdb",
+                url=url,
+                title=title,
+                image_url=image,
+                similarity=similarity,
+                note=f"IQDB 相似度 {similarity:g}%（booru 库命中，只当线索）",
+            ).finalize()
+        )
+    return found
+
+
+class IqdbEngine:
+    """IQDB 二次元图库反查：免 key、返回 HTML、慢。"""
+
+    name = "iqdb"
+    # 它自己就要跑半分钟。以前按 engine_timeout 的 0.6 折成 35 秒，结果连着三单
+    # 全被外层砍掉（TimeoutError、0 条）。现在自带时限，不再跟 engine_timeout 挂钩：
+    # deadline_seconds 交给 ``_engine_deadline`` 优先采用，timeout 同时是 HTTP 读超时。
+    deadline_factor = 1
+
+    def __init__(
+        self,
+        proxy: ProxySpec = "",
+        timeout: float = 75.0,
+        min_similarity: float = 70.0,
+    ) -> None:
+        self.proxy = proxy
+        self.timeout = timeout
+        # 外层总时限比 HTTP 超时多 5 秒，留出解析与线程收尾。
+        self.deadline_seconds = float(timeout) + 5.0
+        self.min_similarity = float(min_similarity)
+
+    def search(self, raw: bytes, image_url: str = "", stream_id: str = "") -> list[Candidate]:
+        session = make_session(self.proxy)
+        try:
+            upload = session.post(
+                IQDB_URL,
+                files={"file": ("image.png", raw, "image/png")},
+                timeout=_timeout(self.timeout),
+            )
+            if upload.status_code != 200:
+                raise EngineError(f"IQDB 返回 HTTP {upload.status_code}")
+            return parse_iqdb_results(upload.text, min_similarity=self.min_similarity)
+        except EngineError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise EngineError(f"{type(exc).__name__}: {str(exc)[:160]}") from exc
+        finally:
+            session.close()

@@ -13,11 +13,18 @@ image_wait_seconds = 60
 # 合并转发里显示的昵称
 nickname = "麦麦寻人"
 
-# 首次结果怎么发。默认 false：用合并转发卡片，和以前一样。
-# 改成 true：首次结果换成一条普通图文消息（文字结论 + 最多 3 张关键图），
-# 适合合并转发卡片老是显示不出来、群里看不到结果的环境。
-# 不管开关怎么设，「更多」始终走合并转发。
+# 首次结果怎么发：forward = 合并转发卡片（默认）／text = 一条图文消息／image = 一张长图。
+# 群里随时能用指令临时换：「直发」「文字」换 text，「图」「长图」「图片」换 image，
+# 「转发」「卡片」换回 forward；只影响下一条结果，不改这里的默认值。
+# 不管这里怎么设，「更多」始终走合并转发。
+first_result_mode = "forward"
+
+# 下面两个是旧开关，只在 first_result_mode 没写时兜底，留着无害。
+# 首次结果改成一条普通图文消息（文字结论 + 最多 3 张关键图）。
 plain_first_reply = false
+
+# 把结果画成一张长图再发（首次结果与「<指令> 图」都走这条路）。
+result_card_image = false
 
 # 结果保留时间（分钟）。期间回复「<指令> 更多 <任务编号>」可以重发完整结果。
 # 默认 1440 分钟 = 1 天；过期后缓存被清掉，再发「更多」会提示重新搜。
@@ -108,11 +115,11 @@ max_concurrent_tasks = 3
 [engines]
 # 引擎优先级（调整顺序就是调整优先级）：越靠前越优先采用和展示。
 # 可填 lens、yandex、baidu、saucenao，删掉某个名字即不使用它。
-priority = ["lens", "yandex", "baidu", "saucenao"]
+priority = ["lens", "yandex", "baidu", "saucenao", "iqdb"]
 # 插画路线的引擎优先级：SauceNAO 相似度达到 route_similarity 时自动切到这条顺序
 priority_drawn = ["saucenao", "yandex", "baidu", "lens"]
 
-# ---- 下面五段各自独立：四个引擎、AI 图检测，以及视觉复核 / Grok 兜底 ----
+# ---- 下面几段各自独立：五大引擎、AI 图检测，以及视觉复核 / Grok 兜底 ----
 
 # Google Lens（SerpAPI）
 # 注册：https://serpapi.com/users/sign_up
@@ -148,6 +155,20 @@ routes = []
 enabled = true
 keys = []
 max_results = 3
+
+# IQDB：老牌二次元图库反查（danbooru / gelbooru / konachan / yande.re / zerochan
+# 这一系 booru），免 key、不用代理。返回 HTML，一次要跑半分钟左右。
+# 它对插画有效（实测库内图 99% 命中），对真人图基本没用（16 条最高只有 50%），
+# 所以定位是「照片路线里的插画兜底」：SauceNAO 没到阈值时靠它标出「这其实是插画」。
+# 命中的链接全是 booru 站，按既有口径只当线索，不会当成出处。
+[iqdb]
+enabled = true
+keys = []
+max_results = 4
+min_similarity = 70
+# 它自己的时限（秒），不跟 engine_timeout 走。实测一次 27~37 秒，以前按 0.6 折成
+# 35 秒，2026-12-11 那三单全被砍成超时（TimeoutError、0 条）。低于 60 会开始偶发超时。
+timeout = 75
 
 # SauceNAO：自带相似度，适合二次元插画，对真人 coser 命中率一般。
 # 注册：https://saucenao.com/user.php ，key 在 https://saucenao.com/user.php?page=search-api

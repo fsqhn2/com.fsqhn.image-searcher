@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode, urlparse
 
 API_BASE = "https://api.fxtwitter.com"
@@ -67,6 +69,26 @@ def parse_tweet_id(text: str) -> str:
         if _BARE_ID.match(token):
             return token
     return ""
+
+
+def parse_created_at(text: str) -> datetime | None:
+    """fxtwitter 的 ``created_at`` 转成 UTC datetime。
+
+    实测格式是 ``Fri Oct 16 12:58:55 +0000 2026``（RFC 2822）。解不出来返回
+    None，调用方按「没拿到时间」处理，不影响判定。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def build_api_url(tweet_id: str, handle: str = "") -> str:

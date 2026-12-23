@@ -720,6 +720,9 @@ class PlainFirstReplySwitchTest(unittest.TestCase):
         plugin._ctx = types.SimpleNamespace(logger=logging.getLogger("test"), send=Sender())
         config = mock.Mock()
         config.plugin.plain_first_reply = plain
+        # 这个类只测老的两个布尔开关：first_result_mode 留空，走兜底逻辑。
+        config.plugin.first_result_mode = ""
+        config.plugin.result_card_image = False
         config.plugin.show_reference = True
         config.plugin.nickname = "麦麦寻人"
         config.plugin.task_ttl_minutes = 15
@@ -777,6 +780,128 @@ class PlainFirstReplySwitchTest(unittest.TestCase):
         """「更多」不受开关影响：它是用户主动要的，卡片发得出来就够。"""
         calls = self._run(plain=True, replay=True)
         self.assertEqual(calls[0][0], "forward")
+
+
+class ResultImageSwitchTest(unittest.TestCase):
+    """`first_result_mode` 决定首次结果怎么发：forward 卡片 / text 图文 / image 长图。
+
+    12-10 定下的：默认仍是合并转发卡片，但群里能用「图」「直发」「转发」临时换一种，
+    配置也能改默认。不管选哪个，「更多」仍然按合并转发发。
+    """
+
+    def _run(self, *, mode: str, replay: bool):
+        import asyncio
+
+        from core.tasks import SearchOutcome, SearchTask
+
+        module = import_plugin()
+        plugin = object.__new__(module.ImageSearcherPlugin)
+        plugin._self_id = ""
+        plugin._tasks = object()
+        calls: list[tuple[str, object]] = []
+
+        class Sender:
+            async def forward(self, nodes, where):
+                calls.append(("forward", where))
+                return True
+
+            async def text(self, text, where, **kwargs):
+                calls.append(("text", where))
+                return True
+
+            async def hybrid(self, segments, where):
+                calls.append(("hybrid", segments))
+                return True
+
+        plugin._ctx = types.SimpleNamespace(logger=logging.getLogger("test"), send=Sender())
+        config = mock.Mock()
+        config.plugin.first_result_mode = mode
+        config.plugin.result_card_image = False
+        config.plugin.plain_first_reply = False
+        config.plugin.show_reference = True
+        config.plugin.nickname = "麦麦寻人"
+        config.plugin.task_ttl_minutes = 15
+
+        task = SearchTask(
+            task_id="s-test",
+            stream_id="g1",
+            user_id="u1",
+            status="done",
+            outcome=SearchOutcome(status="ok", image_b64="IMG"),
+        )
+
+        async def noop_image(self, task) -> None:
+            return None
+
+        async def noop_engine_images(self, task, *, limit, whole) -> None:
+            return None
+
+        with (
+            mock.patch.object(module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None),
+            mock.patch.object(module.ImageSearcherPlugin, "_ensure_image", noop_image),
+            mock.patch.object(module.ImageSearcherPlugin, "_ensure_engine_images", noop_engine_images),
+            mock.patch.object(module.render, "render_card", lambda text: b"JPEGDATA"),
+            mock.patch.object(
+                module.formatting, "build_first_reply", lambda *a, **k: ("结论文本", ["Q0FORDE="])
+            ),
+            mock.patch.object(
+                module.ImageSearcherPlugin,
+                "config",
+                new_callable=mock.PropertyMock,
+                return_value=config,
+            ),
+        ):
+            asyncio.run(plugin._send_forward(task, 5, replay=replay))
+        return calls
+
+    def test_image_mode_sends_card_first(self) -> None:
+        calls = self._run(mode="image", replay=False)
+        self.assertEqual(calls[0][0], "hybrid")
+        segments = calls[0][1]
+        self.assertEqual(len(segments), 2)
+        # 宿主的 send.hybrid 用 str(segment["content"]) 塞 binary_data_base64，
+        # 给 bytes 会变成 "b'\\xff\\xd8…'" 废串、图片段失效（12-10 13:18 的根因）。
+        self.assertEqual(segments[0]["content"], base64.b64encode(b"JPEGDATA").decode())
+        self.assertEqual(segments[1]["content"], "Q0FORDE=")
+        self.assertTrue(all(isinstance(segment["content"], str) for segment in segments))
+
+    def test_text_mode_sends_hybrid(self) -> None:
+        calls = self._run(mode="text", replay=False)
+        self.assertEqual(calls[0][0], "hybrid")
+
+    def test_forward_mode_sends_forward(self) -> None:
+        calls = self._run(mode="forward", replay=False)
+        self.assertEqual(calls[0][0], "forward")
+
+    def test_more_still_forwards(self) -> None:
+        calls = self._run(mode="image", replay=True)
+        self.assertEqual(calls[0][0], "forward")
+
+    def test_default_mode_is_forward(self) -> None:
+        module = import_plugin()
+        self.assertEqual(module.PluginSectionConfig().first_result_mode, "forward")
+
+    def test_legacy_flags_still_map(self) -> None:
+        """老配置的两个布尔开关只在 first_result_mode 没写时兜底。"""
+        module = import_plugin()
+        plugin = object.__new__(module.ImageSearcherPlugin)
+
+        def mode_of(section) -> str:
+            config = mock.Mock()
+            config.plugin = section
+            with mock.patch.object(
+                module.ImageSearcherPlugin, "config", new_callable=mock.PropertyMock, return_value=config
+            ):
+                return plugin._first_result_mode()
+
+        section = mock.Mock(first_result_mode="", result_card_image=True, plain_first_reply=False)
+        self.assertEqual(mode_of(section), "image")
+        section = mock.Mock(first_result_mode="", result_card_image=False, plain_first_reply=True)
+        self.assertEqual(mode_of(section), "text")
+        section = mock.Mock(first_result_mode="", result_card_image=False, plain_first_reply=False)
+        self.assertEqual(mode_of(section), "forward")
+        section = mock.Mock(first_result_mode="image", result_card_image=False, plain_first_reply=False)
+        self.assertEqual(mode_of(section), "image")
 
 
 class HelpCommandTest(unittest.TestCase):
@@ -990,11 +1115,11 @@ class PlainResendCommandTest(unittest.TestCase):
         import asyncio
 
         module, plugin, config, calls = self._plugin({})
-        seen: list[tuple[str, str, str]] = []
+        seen: list[tuple[str, str, str, str]] = []
 
-        async def fake_plain(self, current, user_id, wanted):
-            seen.append((current, user_id, wanted))
-            return True, "已直发结果", 2
+        async def fake_plain(self, current, user_id, wanted, *, mode="text"):
+            seen.append((current, user_id, wanted, mode))
+            return True, "已重发", 2
 
         async def boom(self, kwargs):
             raise AssertionError("不该走到取图")
@@ -1016,7 +1141,51 @@ class PlainResendCommandTest(unittest.TestCase):
         ):
             result = asyncio.run(plugin._handle_command("g1", kwargs))
         self.assertTrue(result[0])
-        self.assertEqual(seen, [("g1", "u1", "s-test")])
+        self.assertEqual(seen, [("g1", "u1", "s-test", "text")])
+
+    def test_each_mode_has_its_own_head(self) -> None:
+        """三种发法各有一条指令：图 = image、转发／卡片 = forward、直发／文字 = text。"""
+        import asyncio
+
+        for arg, expected in (
+            ("图 s-test", "image"),
+            ("图片 s-test", "image"),
+            ("转发 s-test", "forward"),
+            ("卡片 s-test", "forward"),
+            ("直发 s-test", "text"),
+            ("文字 s-test", "text"),
+        ):
+            with self.subTest(arg=arg):
+                module, plugin, config, _calls = self._plugin({})
+                seen: list[str] = []
+
+                async def fake_plain(self, current, user_id, wanted, *, mode="text"):
+                    seen.append(mode)
+                    return True, "已重发", 2
+
+                async def boom(self, kwargs):
+                    raise AssertionError("不该走到取图")
+
+                kwargs = {
+                    "message": {
+                        "session_id": "g1",
+                        "message_info": {"user_info": {"user_id": "u1"}},
+                    },
+                    "matched_groups": {"arg": arg},
+                }
+                with (
+                    mock.patch.object(module.ImageSearcherPlugin, "_vlog", lambda *a, **k: None),
+                    mock.patch.object(module.ImageSearcherPlugin, "_plain_task", fake_plain),
+                    mock.patch.object(module.ImageSearcherPlugin, "_resolve_image", boom),
+                    mock.patch.object(
+                        module.ImageSearcherPlugin,
+                        "config",
+                        new_callable=mock.PropertyMock,
+                        return_value=config,
+                    ),
+                ):
+                    asyncio.run(plugin._handle_command("g1", kwargs))
+                self.assertEqual(seen, [expected])
 
 
 class WeiboLowFansHuntTest(unittest.TestCase):
@@ -1552,6 +1721,35 @@ class ShopPageNotANameSourceTest(unittest.TestCase):
         ):
             self.assertFalse(plugin._name_source_page(self._shop()))
             self.assertTrue(plugin._name_source_page(page))
+
+    def test_forum_page_cannot_supply_a_name(self) -> None:
+        """论坛／社区帖的标题是帖子标题，不是人名（s-20261217-2044）。
+
+        NGA 帖开头的板块名「安达与岛村氵」、OurPlay 帖的整句标题都被当成人名
+        拿去各平台搜号；同一条口径见 ``extract.is_forum_page``。
+        """
+        plugin = self._plugin()
+        config = mock.Mock()
+        config.plugin.hash_threshold = 8
+        ourplay = self.module.Candidate(
+            engine="lens",
+            url="https://m.ourplay.net/planet/thread/626307",
+            title="你知道吗安吉拉太好用了,边狱巴士公司玩家社区-OurPlay星球",
+        )
+        ourplay.status = "match"
+        ourplay.distance = 7
+        nga = self.module.Candidate(
+            engine="lens",
+            url="https://bbs.nga.cn/read.php?tid=47305007",
+            title="安达与岛村氵 - 这是啥",
+        )
+        nga.status = "match"
+        nga.distance = 4
+        with mock.patch.object(
+            self.module.ImageSearcherPlugin, "config", config, create=True
+        ):
+            self.assertFalse(plugin._name_source_page(ourplay))
+            self.assertFalse(plugin._name_source_page(nga))
 
     def test_shop_title_does_not_feed_the_x_hunt(self) -> None:
         """「Erotic Lingerie」里的 Lingerie 是个 1.5 万粉的同名号，跟图没关系。"""
@@ -2497,6 +2695,140 @@ class VisionRepostRescueTest(unittest.TestCase):
             )
         )
         self.assertEqual(calls, [])
+
+
+class OwnHandleTest(unittest.TestCase):
+    """搬运页标题里的署名不能当「结论已经落到人身上」。
+
+    s-20261208-2038-e152：lens 在 reddit 上距离 0，标题写着
+    「Soppo cosplay by Mi Mi Mi (@heyymimimi)」。署名被当成落点账号后，标题作者
+    反查、搬运站翻候选号、repost 降级一条都没跑，结论就停在 reddit 页上。
+    """
+
+    _URL = "https://www.reddit.com/r/GirlsFrontline2/comments/1wn1g3c/soppo/"
+    _TITLE = "Soppo cosplay by Mi Mi Mi (@heyymimimi) : r/GirlsFrontline2"
+
+    def _candidate(self, module, *, url: str = "", title: str = ""):
+        return module.Candidate(
+            engine="lens",
+            url=url or self._URL,
+            source="Reddit",
+            title=title or self._TITLE,
+            distance=0,
+            status="match",
+        ).finalize()
+
+    def test_signature_handle_is_not_an_own_account(self) -> None:
+        module = import_plugin()
+        item = self._candidate(module)
+        # 账号留着当线索，但不能算落点自己的账号。
+        self.assertEqual(item.handle, "@heyymimimi")
+        self.assertEqual(module.handles.own_handle(item), "")
+
+    def test_signature_handle_does_not_block_repost_demotion(self) -> None:
+        module = import_plugin()
+        plugin = module.ImageSearcherPlugin.__new__(module.ImageSearcherPlugin)
+        item = self._candidate(module)
+        self.assertTrue(plugin._is_repost_result(item))
+
+    def test_own_account_still_counts(self) -> None:
+        module = import_plugin()
+        plugin = module.ImageSearcherPlugin.__new__(module.ImageSearcherPlugin)
+        item = self._candidate(
+            module,
+            url="https://x.com/ayawan1012/status/1",
+            title="",
+        )
+        self.assertEqual(module.handles.own_handle(item), "@ayawan1012")
+        self.assertFalse(plugin._is_repost_result(item))
+
+
+class RepostScanNoteTest(unittest.TestCase):
+    """翻号池的结果不能把「接口报错」写成「谁都没发这张」。
+
+    e92a 那单日志里 @youtiao99 的带图帖 404、X 搜索 503，trace 却写
+    「翻过 2 个候选号，谁都没发这张」，看着像查过、确实没有。
+    """
+
+    def test_all_failed_is_not_a_negative_finding(self) -> None:
+        module = import_plugin()
+        note = module.ImageSearcherPlugin._repost_scan_note(
+            {"scanned": ["youtiao99", "youmenzi"], "failed": ["youtiao99", "youmenzi"]}
+        )
+        self.assertIn("接口全都报错", note)
+        self.assertNotIn("谁都没发这张", note)
+
+    def test_partial_failure_names_both_sides(self) -> None:
+        module = import_plugin()
+        note = module.ImageSearcherPlugin._repost_scan_note(
+            {"scanned": ["okname", "badname"], "failed": ["badname"]}
+        )
+        self.assertIn("@badname 没翻成", note)
+        self.assertIn("@okname", note)
+
+    def test_clean_scan_says_nobody_posted_it(self) -> None:
+        module = import_plugin()
+        note = module.ImageSearcherPlugin._repost_scan_note(
+            {"scanned": ["a", "b"], "failed": []}
+        )
+        self.assertIn("谁都没发这张", note)
+
+
+class LatestTaskScopeTest(unittest.TestCase):
+    """「状态」「直发」「更多」不带编号时取本会话最近一单，不各挑各的。
+
+    12-10 11:50 群里 3354956006 搜的那单跑完，11:53 另一个用户查「状态」，
+    回的是他自己 11:22 那单；紧接着的「直发」又把 11:22 的结果贴了一遍。
+    原因是 `_latest_task` 先按 (会话+用户) 匹配，只要这个人以前搜过一次，
+    群里之后别人搜的单永远看不见。
+    """
+
+    def _plugin(self, tasks):
+        module = import_plugin()
+        plugin = object.__new__(module.ImageSearcherPlugin)
+        plugin._self_id = ""
+        plugin._tasks = store_with(tasks)
+        return plugin
+
+    @staticmethod
+    def _done(task_id: str, stream: str, user: str, created: float):
+        from core.tasks import SearchTask
+
+        return SearchTask(
+            task_id=task_id,
+            stream_id=stream,
+            user_id=user,
+            status="done",
+            created_at=created,
+            finished_at=created + 5,
+        )
+
+    def test_recent_in_stream_beats_own_previous(self) -> None:
+        now = time.time()
+        own = self._done("s-own", "g1", "u1", now - 300)
+        other = self._done("s-other", "g1", "u2", now - 60)
+        plugin = self._plugin([own, other])
+        self.assertEqual(plugin._latest_task("g1", "u1").task_id, "s-other")
+
+    def test_running_task_is_picked(self) -> None:
+        """本会话有一单还在跑时，「状态」要回「搜索中」，不能被上一单顶掉。"""
+        from core.tasks import SearchTask
+
+        now = time.time()
+        own = self._done("s-own", "g1", "u1", now - 300)
+        running = SearchTask(
+            task_id="s-run", stream_id="g1", user_id="u2", created_at=now - 30
+        )
+        plugin = self._plugin([own, running])
+        self.assertEqual(plugin._latest_task("g1", "u1").task_id, "s-run")
+
+    def test_other_stream_does_not_leak(self) -> None:
+        now = time.time()
+        mine = self._done("s-mine", "g1", "u1", now - 300)
+        elsewhere = self._done("s-elsewhere", "g2", "u2", now - 60)
+        plugin = self._plugin([mine, elsewhere])
+        self.assertEqual(plugin._latest_task("g1", "u1").task_id, "s-mine")
+        self.assertIsNone(plugin._latest_task("g3", "u1"))
 
 
 if __name__ == "__main__":

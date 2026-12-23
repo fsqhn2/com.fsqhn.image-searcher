@@ -237,7 +237,49 @@ PAGE_SEGMENTS: dict[str, frozenset[str]] = {
             "embed",
         }
     ),
-    "Facebook": frozenset({"profile.php", "pages", "groups", "watch", "reel", "share", "login"}),
+    "Facebook": frozenset(
+        {
+            "profile.php",
+            "pages",
+            "groups",
+            "watch",
+            "reel",
+            "share",
+            "login",
+            # 相册／单张照片／视频／活动这些路径段都不是账号名：实测 s-20261217-2044
+            # 「按名字找号」把 facebook.com/media/set/?set=… 读成了「Facebook media」
+            # 摆进首屏。
+            "media",
+            "set",
+            "photo",
+            "videos",
+            "video",
+            "photos",
+            "events",
+            "event",
+            "stories",
+            "story",
+            "permalink",
+            "marketplace",
+            "gaming",
+            "hashtag",
+            "fundraisers",
+            "bookmarks",
+            "messages",
+            "notifications",
+            "friends",
+            "search",
+            "about",
+            "help",
+            "policies",
+            "privacy",
+            "terms",
+            "settings",
+            "ads",
+            "business",
+            "developers",
+        }
+    ),
     "Patreon": frozenset({"join", "posts", "login", "home", "cw", "collection", "collections"}),
 }
 
@@ -253,6 +295,26 @@ def is_page_segment(platform: str, handle: str) -> bool:
 def has_cjk(text: str) -> bool:
     """里面有没有汉字。"""
     return bool(_CJK.search(text or ""))
+
+
+_SENTENCE_PUNCT = re.compile(r"[？?！!。，,、；;…]")
+
+
+def looks_like_sentence(text: str = "") -> bool:
+    """这串字更像一句话（漫画台词、字幕），不是人名或账号。
+
+    视觉读水印会把漫画对话框整句抄下来：s-20261217-2044 读成「你就给我 艾草
+    再跟我说 说这几个字」，既摆到首屏当「图上水印」，又被拿去各平台按名字
+    搜人。汉字被空白断成两截以上（且够长）、或者带句读标点，都算句子；
+    英文名（``Mio Kuuko``）和连着写的中文昵称不受影响。
+    """
+    raw = str(text or "").strip()
+    if not raw or not has_cjk(raw):
+        return False
+    if _SENTENCE_PUNCT.search(raw):
+        return True
+    parts = [part for part in re.split(r"\s+", raw) if has_cjk(part)]
+    return len(parts) >= 2 and len(re.sub(r"\s+", "", raw)) >= 8
 
 
 def at_names(texts: list[str], limit: int = 4) -> list[str]:
@@ -337,6 +399,57 @@ def _strip_title_tag(value: str) -> str:
     return value.strip()
 
 
+# 「求大佬整理悠宝三岁最新合集」这类求资源帖：整句标题里唯一有用的就是那个人名。
+# 名字前面挂着「求大佬整理」、后面缀着「最新合集」，按分隔符切出来是整句，拿去
+# 各平台搜一条都对不上（s-20261210-1535-8468d88d7faf 就是这样白跑了一轮 X／微博／
+# B 站）。这里只做一件事：把请求词和合集尾缀剥掉，剩下的当中文名试一次。
+_REQUEST_HEAD = re.compile(
+    r"^求\s*(?:大佬|大神|好心人|各位|人)?\s*(?:帮忙|帮)?\s*"
+    r"(?:整理|分享|发布|打包|补档|汇总)?\s*"
+)
+_REQUEST_TAIL = re.compile(
+    r"\s*(?:的)?\s*(?:最新|近期|全部|完整|超全|全套)?\s*"
+    r"(?:合集|资源|图包|原图包|打包|整理|全套|图集|作品集)\s*$"
+)
+_REQUEST_LEFTOVER = re.compile(
+    r"求出处|求原图|求这张|求此图|有没有|谁知道|谁有|是谁|在哪|出自哪|"
+    r"合集|整理|资源|图包|打包|大佬|大神|帮忙"
+)
+
+
+def request_name(text: str = "") -> str:
+    """求资源／求合集帖标题里的那个人名；不是这类标题就返回空串。
+
+    ``「求大佬整理悠宝三岁最新合集」`` → ``「悠宝三岁」``。剥完还剩求助词或长度
+    不合理的（``「求这张图出处有没有大佬知道这个coser是谁谢谢」``）一律丢掉——
+    那种标题抽出来的半句拿去搜，只会白花检索额度。
+    """
+    value = _strip_title_tag(str(text or "").strip())
+    if not value:
+        return ""
+    # 资源站标题常是「求大佬整理 XX 最新合集 - 咖啡馆 - 萌の领域」：先把站名和
+    # 版块那几段切掉，剩下的头一段里才有人名。
+    if _TITLE_SPLIT.search(value):
+        value = _TITLE_SPLIT.split(value, 1)[0].strip()
+    if not value:
+        return ""
+    stripped = _REQUEST_HEAD.sub("", value).strip(" -_|/·:：,，、")
+    for _ in range(3):
+        trimmed = _REQUEST_TAIL.sub("", stripped).strip(" -_|/·:：,，、")
+        if trimmed == stripped:
+            break
+        stripped = trimmed
+    if stripped == value or not (2 <= len(stripped) <= 24):
+        return ""
+    if _REQUEST_LEFTOVER.search(stripped) or is_stop_word(stripped):
+        return ""
+    # 求图帖标题里的问句不是人名：s-20261222-1551 的「求这张图出处！ NGA玩家社区」
+    # 剥掉「求」后剩下「这张图出处！ NGA玩家社区」，被当成作者去 X 上找了一轮。
+    if _SENTENCE_PUNCT.search(stripped):
+        return ""
+    return stripped
+
+
 def title_author(text: str) -> str:
     """转载站标题里的作者名：剥掉分类标签后取第一个分隔符之前那段。
 
@@ -349,11 +462,20 @@ def title_author(text: str) -> str:
     value = _strip_title_tag(str(text or "").strip())
     if not value:
         return ""
+    # 求资源帖先单独走一道：整句标题里只有那个人名有用（「求大佬整理悠宝三岁最新
+    # 合集」→「悠宝三岁」）。不是这类标题就返回空串，照旧往下按分隔符切。
+    request = request_name(value)
+    if request:
+        return request
     if not _TITLE_SPLIT.search(value):
         # 没有分隔符就不猜：整句话里什么都可能是名字，交给署名抽取那条线去认。
         return ""
     head = _TITLE_SPLIT.split(value, 1)[0].strip()
     if head.lower() in _STOP:
+        return ""
+    # 带句读标点的是一句帖子标题（「你知道吗安吉拉太好用了,边狱巴士公司玩家社区
+    # -OurPlay星球」），不是人名：别拿它去 X 找号、也别让它进名字候选。
+    if _SENTENCE_PUNCT.search(head):
         return ""
     return head[:40]
 
@@ -461,6 +583,37 @@ def is_platform_name(text: str = "") -> bool:
         if not tail or tail.isdigit():
             return True
     return False
+
+
+# 水印上的署名常写成「By绝世愚人」「©绝世愚人」：模型会把整串填进账号，
+# 可它带中文不是 X 号，旧流程只认 @ 后面的中文名，整条线索就丢了
+# （s-20261222-1555 的图右下角就写着 By绝世愚人）。
+_CREDIT_PREFIX = re.compile(
+    r"^\s*(?:by|©|Ⓒ|credit(?:\s+to)?|artist|photo(?:graph(?:y|er))?|shot|coser"
+    r"|画师|作者|绘制|署名)\s*[:：\-]?\s*",
+    re.I,
+)
+_CREDIT_BAD = re.compile(r"[？?！!。，,、；;…/\\|@＠#*<>《》【】\[\]{}]")
+
+
+def credit_name(text: str = "") -> str:
+    """水印里的中文署名昵称：``By绝世愚人`` → ``绝世愚人``。
+
+    只收带中文、长度合理、不像整句话的名字；平台名／板块名／站名与带斜杠的
+    标牌文字（「润20/次 绝对领域」）不算。纯 ASCII 的署名归 ``vision`` 那套
+    X 账号抽取管，不在这里处理。
+    """
+    raw = str(text or "").strip().strip("\"'“”")
+    if not raw or "@" in raw or not has_cjk(raw):
+        return ""
+    name = _CREDIT_PREFIX.sub("", raw).strip(" -_|/·:：,，、")
+    if not (2 <= len(name) <= 24) or not has_cjk(name):
+        return ""
+    if _CREDIT_BAD.search(name) or looks_like_sentence(name):
+        return ""
+    if is_stop_word(name) or is_platform_name(name) or is_board_name(name):
+        return ""
+    return name
 
 
 # X 上的「集图 / 约拍号」：显示名整串由题材词拼出来（「私房写真摄影」「美图分享」
@@ -1057,6 +1210,23 @@ def is_signature_only(source: str) -> bool:
     """
     host = (source or "").strip().lower()
     return any(token in host for token in SIGNATURE_SOURCES)
+
+
+def own_handle(item: object) -> str:
+    """候选落点这一页 **自己标明** 的账号；搬运站标题里的署名不算。
+
+    reddit 的标题常写「Soppo cosplay by Mi Mi Mi (@heyymimimi)」，那个号是原作者、
+    不是发帖人。下游判断只看 ``handle`` 有没有值就当「结论已经落到人身上」，于是
+    标题作者反查、搬运站翻候选号、repost 降级全被这一行挡住——s-20261208-2038-e152
+    的结论就停在 reddit 页上，用户看到的平台是 reddit.com。署名在
+    ``Candidate.signature_handle`` 上单独标着，这里按「能不能当成本人」来判。
+    """
+    if item is None:
+        return ""
+    handle = str(getattr(item, "handle", "") or "").strip()
+    if not handle or bool(getattr(item, "signature_handle", False)):
+        return ""
+    return handle
 
 
 # 标题里直接贴原帖链接的情况（「[Source] https://x.com/kuru_xox/status/123」）：

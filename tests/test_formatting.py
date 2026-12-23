@@ -107,6 +107,57 @@ class HelpPostLineTest(unittest.TestCase):
         self.assertNotIn("求助帖", text)
 
 
+class MissLayoutWatermarkTest(unittest.TestCase):
+    """没搜到的首屏也要露出图上水印和按名字找到的线索（s-20261222-1555）。"""
+
+    def _text(self, blocks) -> str:
+        return "\n".join(
+            part.get("content", "")
+            for block in blocks
+            for node in block
+            for part in node.get("content") or []
+            if part.get("type") == "text"
+        )
+
+    def test_watermark_is_shown_when_missing(self) -> None:
+        outcome = SearchOutcome(
+            status="not_found",
+            best=None,
+            candidates=[],
+            vision={
+                "ok": True,
+                "checked": 16,
+                "watermark": "By绝世愚人",
+                "watermark_text": "By绝世愚人",
+            },
+        )
+        text = self._text(build_result_forwards(_task(outcome), command="盆地找鸡"))
+        self.assertIn("图上水印：By绝世愚人", text)
+
+    def test_name_hunt_clue_is_shown_when_missing(self) -> None:
+        outcome = SearchOutcome(
+            status="not_found",
+            best=None,
+            candidates=[],
+            name_hunt={
+                "name": "绝世愚人",
+                "status": "seen",
+                "profiles": [
+                    {
+                        "platform": "微博",
+                        "handle": "6791234567",
+                        "name": "绝世愚人",
+                        "followers": 52000,
+                        "url": "https://weibo.com/u/6791234567",
+                    }
+                ],
+            },
+        )
+        text = self._text(build_result_forwards(_task(outcome), command="盆地找鸡"))
+        self.assertIn("绝世愚人", text)
+        self.assertIn("weibo.com/u/6791234567", text)
+
+
 class ForwardNodesTest(unittest.TestCase):
     def test_best_candidate_image_goes_to_best_node(self) -> None:
         best = Candidate(engine="lens", url="https://x.com/a/status/1", distance=4, status="match")
@@ -1166,6 +1217,39 @@ class MissLayoutTest(unittest.TestCase):
         self.assertIn("上面 ▍Google Lens 那条", text)
         # 图跟 Lens 那条重复，就不再发一次
         self.assertEqual(self._images(vision), [])
+
+    def test_vision_entry_lists_picked_candidates(self) -> None:
+        """挑中的几条要摆到首屏并写清是视觉判断、指纹没对上（12-15 用户要求）。
+
+        s-20261214-2120：视觉挑了 3 条（Witch Rosemary 11、行觞 23、white⭐ 24），
+        以前只写「挑了 3 条」+「最像的就是上面 Google Lens 那条」，另外两条找不到。
+        """
+        outcome = self._make_outcome()
+        third = Candidate(
+            engine="lens",
+            url="https://x.com/ysb0526K/status/2105323638505574585",
+            image_url="https://img/white.jpg",
+            distance=24,
+            status="vision",
+            platform="X (Twitter)",
+            handle="@ysb0526K",
+            name="white⭐",
+        )
+        third.finalize()
+        outcome.candidates.append(third)
+        outcome.vision["picked_images"] = [
+            "https://img/lens.jpg",
+            "https://img/sauce.jpg",
+            "https://img/white.jpg",
+        ]
+        nodes = build_result_forwards(_task(outcome), command="盆地找鸡")[0]
+        text = self._text(next(node for node in nodes if self._text(node).startswith("🧠 视觉复核")))
+        self.assertIn("视觉判断是同一个人，指纹没对上", text)
+        self.assertIn("只当线索、不算原帖", text)
+        self.assertIn("https://x.com/ysb0526K/status/2105323638505574585", text)
+        self.assertIn("@ysb0526K", text)
+        self.assertIn("指纹距离 24，没过阈值", text)
+        self.assertIn("https://shop.example/p/1", text)
 
     def test_grok_entry_says_what_it_did(self) -> None:
         nodes = build_result_forwards(_task(self._make_outcome()), command="盆地找鸡")[0]
@@ -2898,6 +2982,18 @@ class TitleAuthorLineTest(unittest.TestCase):
         )
         self.assertIn("https://x.com/kuru_xox", formatting._vision_watermark_line(outcome))
 
+    def test_sentence_watermark_is_not_shown(self) -> None:
+        """视觉把漫画对话框整句读成水印：那是台词，不摆到首屏当线索。"""
+        outcome = SearchOutcome(
+            vision={
+                "watermark": "你就给我 艾草 再跟我说 说这几个字",
+                "watermark_state": "missing",
+            }
+        )
+        text = formatting._vision_watermark_line(outcome)
+        self.assertNotIn("艾草", text)
+        self.assertEqual(text, "")
+
     def test_name_and_account_are_split_in_the_line(self) -> None:
         """「染三ran3」要拆成名字「染三」+ 账号「ran3」，别当成一个人名。"""
         outcome = self._make_outcome(
@@ -3128,6 +3224,47 @@ class OtherAccountsLinesTest(unittest.TestCase):
         self.assertTrue(lines)
         self.assertNotIn("也发过这张", "\n".join(lines))
         self.assertIn("TikTok @starrychibun", lines[0])
+        # 一个号都没核过图，必须写出来——「列出来」不等于「确认了」
+        self.assertIn("没核到这张图", lines[0])
+
+    def test_same_name_search_is_a_separate_sentence(self) -> None:
+        """按 X handle 去别的平台搜到的号，不能和「候选页面上写着」混成一句。
+
+        537b/22d8 那两单里，B 站号全是这么搜出来的（bili_75579684928、zhu回来了、
+        TUCvintage…），说成「候选里写着」会让人以为这张图也发在那些号上。
+        """
+        outcome = SearchOutcome(
+            status="ok",
+            other_accounts={
+                "status": "seen",
+                "hit": None,
+                "accounts": [
+                    {
+                        "kind": "instagram",
+                        "platform": "Instagram",
+                        "handle": "takina.lycoris_",
+                        "url": "https://www.instagram.com/takina.lycoris_/",
+                    },
+                    {
+                        "kind": "bilibili",
+                        "platform": "B站",
+                        "handle": "355633293",
+                        "name": "TUCvintage",
+                        "url": "https://space.bilibili.com/355633293",
+                        "source": "按 X @thaiwang 找的同名 UP 主",
+                    },
+                ],
+            },
+        )
+        lines = formatting._other_accounts_lines(outcome)
+        joined = "\n".join(lines)
+        page_line = next(line for line in lines if line.startswith("🌐 候选页面上写着"))
+        name_line = next(line for line in lines if "同名搜到" in line)
+        # 候选页面自带的 IG 号在前一句，按 handle 搜到的 B 站号在后一句
+        self.assertIn("takina.lycoris_", page_line)
+        self.assertNotIn("TUCvintage", page_line)
+        self.assertIn("TUCvintage", name_line)
+        self.assertIn("没核到这张图", joined)
 
     def test_nothing_collected_renders_nothing(self) -> None:
         self.assertEqual(formatting._other_accounts_lines(SearchOutcome()), [])
@@ -3169,7 +3306,7 @@ class HelpTextTest(unittest.TestCase):
         text = build_help("盆地找鸡", ttl_minutes=1440)
         for word in ("重搜", "更多", "直发", "xid"):
             self.assertIn(word, text)
-        self.assertIn("盆地找鸡 直发", text)
+        self.assertIn("盆地找鸡 图", text)
 
     def test_uses_real_command_not_nickname(self) -> None:
         """例子里必须是真指令：昵称只是显示名，抄了触发不了。"""
@@ -3183,11 +3320,13 @@ class HelpTextTest(unittest.TestCase):
         self.assertNotIn("```", text)
         self.assertLess(len(text), 600)
 
-    def test_says_merged_forward_not_card(self) -> None:
-        """用户 11-27 定的口径：别叫「卡片」，就写搜索结果的合并转发。"""
+    def test_says_result_is_drawn_as_image(self) -> None:
+        """12-10 改的口径：三种发法各有自己的指令，帮助里要写全。"""
         text = build_help("盆地找鸡")
         self.assertNotIn("卡片", text)
-        self.assertIn("合并转发", text)
+        self.assertIn("盆地找鸡 图", text)
+        self.assertIn("盆地找鸡 直发", text)
+        self.assertIn("盆地找鸡 转发", text)
 
 
 class NameHuntPageSegmentTest(unittest.TestCase):
@@ -3338,4 +3477,68 @@ class VisionPickPreferenceTest(unittest.TestCase):
         self.assertIn("x.com/moliyuYy", text)
         # 搬运站仍在参考区里，只是不再霸占首屏那一行
         self.assertNotIn("👉 视觉挑中的那条（masterfap.net", text)
+
+
+class KnownAuthorOnRepostTest(unittest.TestCase):
+    """搬运页降级但人已经认出来时，首屏要说清「是谁」，不能只有一句「未找到」。
+
+    b0f7 那单：reddit 转载、标题署名 Mi Mi Mi (@heyymimimi)，Patreon 2026-09-20
+    发过「soppo ❤️」。改之前首屏只有「未找到可靠出处」，看着像什么都没查到。
+    """
+
+    def _make_outcome(self) -> SearchOutcome:
+        best = Candidate(
+            engine="lens",
+            url="https://www.reddit.com/r/GirlsFrontline2/comments/1wn1g3c/x/",
+            title="Soppo cosplay by Mi Mi Mi (@heyymimimi) : r/GirlsFrontline2",
+            source="Reddit",
+            distance=0,
+            status="suspect",
+            downgrade="repost",
+            platform="reddit.com",
+            note="搬运页命中：这页上确实有这张图，但那是转载，不是作者发的",
+            handle="@heyymimimi",
+        )
+        best.signature_handle = True
+        return SearchOutcome(
+            status="not_found",
+            best=best,
+            candidates=[best],
+            title_author={
+                "status": "named",
+                "handle": "heyymimimi",
+                "x_name": "Mi Mi Mi",
+                "author": "heyymimimi",
+            },
+            paywall={
+                "platform": "patreon",
+                "shop": "https://www.patreon.com/heyymimimi",
+                "post": {
+                    "title": "soppo ❤️",
+                    "url": "https://www.patreon.com/heyymimimi/posts/soppo-170060121",
+                    "published": "2026-09-20",
+                },
+                "tiers": [
+                    {"title": "Free", "cents": 0, "currency": "USD", "free": True}
+                ],
+                "handle": "heyymimimi",
+            },
+        )
+
+    def test_names_the_author_and_points_at_the_paywall(self) -> None:
+        text, _ = build_first_reply(_task(self._make_outcome()), command="盆地找鸡")
+        self.assertIn("👤 人已经对上了：@heyymimimi（Mi Mi Mi）", text)
+        self.assertIn("Patreon", text)
+        # 已经说清是谁，标题账号那行只留链接，别把同一件事说两遍。
+        self.assertIn("🔗 X 账号：https://x.com/heyymimimi", text)
+        self.assertNotIn("她最近的带图帖里没翻到这张", text)
+
+    def test_no_author_line_when_the_page_is_the_post(self) -> None:
+        outcome = self._make_outcome()
+        assert outcome.best is not None
+        outcome.best.downgrade = ""
+        outcome.best.status = "match"
+        outcome.best.note = "指纹一致（距离 0）"
+        text, _ = build_first_reply(_task(outcome), command="盆地找鸡")
+        self.assertNotIn("人已经对上了", text)
 

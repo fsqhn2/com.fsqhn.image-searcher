@@ -325,6 +325,22 @@ class TaskStore:
             return None
         return max(candidates, key=lambda task: task.finished_at or task.created_at)
 
+    def recent_in_stream(self, stream_id: str) -> SearchTask | None:
+        """本会话最近建的那一单，跑没跑完都算。
+
+        查状态、直发、更多取的都是「这个会话最近那一单」。群里几个人各自搜图时，
+        如果先按 (会话+用户) 匹配，回「状态」会拿到自己上一次那单，看着就像这次的
+        搜索压根没发生——12-10 11:50 别人搜的图跑完，11:53 用户查状态拿到的是自己
+        11:22 那单。按创建时间取，正在跑的那单也会被选中，回「搜索中」。
+        """
+        self.cleanup()
+        candidates = [
+            task for task in self._tasks.values() if task.stream_id == stream_id
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda task: (task.created_at, task.task_id))
+
     def running_count(self) -> int:
         return sum(1 for task in self._tasks.values() if task.status == "running")
 

@@ -242,6 +242,30 @@ class ProfilesFromSearchTest(unittest.TestCase):
         self.assertNotIn(("Facebook", "coser.home"), got)
         self.assertIn(("Facebook", "some.coser"), got)
 
+    def test_facebook_album_page_is_not_a_profile(self) -> None:
+        """`facebook.com/media/set/?set=…` 是相册，不是「Facebook media」主页。
+
+        s-20261217-2044：按名字找号把这篇相册摆成了首页线索。
+        """
+        payload = {
+            "organic_results": [
+                {
+                    "title": "安达与岛村氵 - Facebook",
+                    "link": "https://www.facebook.com/media/set/?set=a.2070691129641420&type=3&comment_id=2070929359617597",
+                    "snippet": "",
+                },
+                {
+                    "title": "某个主页",
+                    "link": "https://www.facebook.com/some.coser",
+                    "snippet": "",
+                },
+            ]
+        }
+        found = identity.profiles_from_search(payload)
+        got = {(row["platform"], row["handle"]) for row in found}
+        self.assertNotIn(("Facebook", "media"), got)
+        self.assertIn(("Facebook", "some.coser"), got)
+
     def test_same_handle_twice_only_once(self) -> None:
         payload = {
             "organic_results": [
